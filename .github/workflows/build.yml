@@ -1,21 +1,89 @@
 name: Build arm64 AppImage
+# Looks for a new Azahar RF release (or new FeralAI patches) every 6 hours. A version that fails
+# gets an issue, and is not tried again unless the patches change or the run is forced.
 on:
+  schedule:
+    - cron: '23 */6 * * *'
   push:
     branches: [main]
     paths: ['patches/**']
   workflow_dispatch:
+    inputs:
+      force: {description: Build even if nothing changed, type: boolean, default: false}
 permissions:
   contents: write
-  actions: read
+  actions: write
+  issues: write
 concurrency:
   group: build
-  cancel-in-progress: true
+  cancel-in-progress: false
 env:
   UPSTREAM: https://github.com/rfandango/azahar-rf.git
-  UPSTREAM_SHA: 32ffb27628b0f3085c206a00fd551c64c49893e8
+  UPSTREAM_REPO: rfandango/azahar-rf
+  FERAL: https://github.com/FeralAI/azahar-rf-drm-lease-appimage.git
   RECIPE_SHA: ebbb053933a74a781651ef162ff3683e035565d6
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      sha: ${{ steps.pick.outputs.sha }}
+      key: ${{ steps.pick.outputs.key }}
+      build: ${{ steps.pick.outputs.build }}
+      mods: ${{ steps.patches.outputs.mods }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Look for a new version
+        id: pick
+        run: |
+          set -euo pipefail
+          git clone -q --depth 1 "$FERAL" /tmp/feral
+          # App releases are tagged by commit; turnip-* ones are graphics drivers
+          tag=$(gh release list -R "$UPSTREAM_REPO" --exclude-drafts --limit 50 --json tagName,createdAt \
+            -q '[.[] | select(.tagName | test("^[0-9a-f]{7,40}(-rc)?$"))] | sort_by(.createdAt) | last | .tagName')
+          [[ "$tag" =~ ^[0-9a-f]{7,40}(-rc)?$ ]] || { echo "::error::Unexpected tag '$tag'"; exit 1; }
+          sha=$(gh api "repos/$UPSTREAM_REPO/commits/$tag" -q .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          key=${sha:0:9}-$(cat /tmp/feral/patches/*.patch patches/*.patch | sha256sum | cut -c1-12)
+          body=$(gh release view --json body -q .body 2> /dev/null || true)
+          last=$(sed -n 's/^Upstream: \([0-9a-f]\{40\}\).*/\1/p' <<< "$body" | head -1)
+          build=true
+          if [ "${{ inputs.force }}" = true ]; then echo "Forced"
+          elif grep -qF "Key: $key" <<< "$body"; then echo "$tag is already published"; build=false
+          elif gh issue list --state all --limit 100 --json title -q '.[].title' | grep -F "($key)"; then
+            echo "$tag already failed with these patches: see the issues"; build=false
+          elif [ -n "$last" ] && [ "$last" != "$sha" ] &&
+               [ "$(gh api "repos/$UPSTREAM_REPO/compare/$last...$sha" -q .status 2> /dev/null || true)" = behind ]; then
+            echo "$tag is older than what is published"; build=false
+          fi
+          echo "tag=$tag sha=$sha key=$key last=$last build=$build"
+          { echo "tag=$tag"; echo "sha=$sha"; echo "key=$key"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+      - name: Pick the patches
+        id: patches
+        if: steps.pick.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          git clone -q --filter=blob:none "$UPSTREAM" /tmp/src
+          git -C /tmp/src checkout -q "${{ steps.pick.outputs.sha }}"
+          bash select-patches.sh /tmp/src /tmp/feral /tmp/chosen
+          ls /tmp/chosen
+          n=$(find /tmp/src/src/android/app/src/main/assets/bundled_mods -type f \( -name '*.ini' -o -name '*.ips' \) | wc -l)
+          [ "$n" -gt 0 ]; echo "mods=$n" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        if: steps.pick.outputs.build == 'true'
+        with: {name: patches, path: /tmp/chosen}
+      # GitHub stops schedules after 60 days without commits; this resets that
+      - name: Keep the schedule alive
+        if: always()
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable" || true
   build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    env:
+      UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
     runs-on: ubuntu-24.04-arm
     container: ghcr.io/pkgforge-dev/archlinux:latest
     timeout-minutes: 340
@@ -24,9 +92,10 @@ jobs:
         with:
           repository: pkgforge-dev/Azahar-AppImage-Enhanced
           ref: ${{ env.RECIPE_SHA }}
-      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
         with:
-          path: .recipe
+          name: patches
+          path: .recipe/patches
       - uses: pkgforge-dev/anylinux-setup-action@0964f2258d6c93d1391359978dde081fd8b3c6af
       - name: Adapt recipe
         run: |
@@ -35,7 +104,7 @@ jobs:
           sed -i 's|^REPO=.*|REPO="'"$UPSTREAM"'"|' $d
           sed -i 's/^\([[:space:]]*\)TAG=[$](git tag .*/\1TAG='"$UPSTREAM_SHA"'/' $d
           sed -i 's|^\([[:space:]]*\)echo "$TAG" > ~/version|\1echo "${TAG%"${TAG#???????}"}-mods" > ~/version|' $d
-          sed -i '/^git submodule update --init --recursive/a for p in "$GITHUB_WORKSPACE"/.recipe/patches/*.patch; do echo "Applying ${p##*/}"; git apply --index "$p"; done' $d
+          sed -i '/^git submodule update --init --recursive/a for p in "$GITHUB_WORKSPACE"/.recipe/patches/*.patch; do echo "Applying ${p##*/}"; git apply --3way --index "$p"; done' $d
           sed -i 's/-DENABLE_OPENGL=ON/-DENABLE_OPENGL=OFF/; s/-DCITRA_USE_PRECOMPILED_HEADERS=OFF/-DCITRA_USE_PRECOMPILED_HEADERS=ON/' $d
           sed -i 's/^export APPNAME=Azahar$/export APPNAME=Azahar-RF-Mods/; s/self-updater.hook://; /^export UPINFO/d' $m
           grep -q "TAG=$UPSTREAM_SHA" $d; grep -q 'mods" > ~/version' $d; grep -q '.recipe/patches' $d
@@ -57,7 +126,57 @@ jobs:
           name: AppImage-aarch64
           path: dist
   publish:
-    needs: build
-    uses: ./.github/workflows/publish.yml
-    with:
-      run_id: ${{ github.run_id }}
+    needs: [check, build]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.check.outputs.tag }}
+      SHA: ${{ needs.check.outputs.sha }}
+      KEY: ${{ needs.check.outputs.key }}
+      MODS: ${{ needs.check.outputs.mods }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with: {name: AppImage-aarch64, path: dist}
+      - name: Install a virtual screen
+        run: sudo apt-get update -q && sudo apt-get install -y -q xvfb
+      - name: Start it and look
+        timeout-minutes: 6
+        run: |
+          set -eu
+          mv dist/*.AppImage dist/Azahar-RF.AppImage; chmod +x dist/Azahar-RF.AppImage
+          mkdir -p t/home; cd t
+          timeout -k 5 120 ../dist/Azahar-RF.AppImage --appimage-extract > extract.log 2>&1 < /dev/null || { tail extract.log; exit 1; }
+          run=$(ls -d "$PWD"/*/AppRun | head -1)
+          Xvfb :9 -screen 0 1280x800x24 > /dev/null 2>&1 & sleep 3
+          export DISPLAY=:9 HOME=$PWD/home XDG_DATA_HOME=$PWD/home/data XDG_CONFIG_HOME=$PWD/home/config QT_QPA_PLATFORM=xcb
+          mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+          setsid "$run" > run.log 2>&1 < /dev/null & pid=$!
+          sleep 25
+          alive=no; kill -0 $pid && alive=yes
+          kill -9 -- -$pid 2> /dev/null || true; pkill -9 -f azahar || true
+          tail -40 run.log
+          find home -path '*bundled_mods*' -type f > got; n=$(wc -l < got)
+          echo "still running after 25 s: $alive; mod files unpacked: $n"
+          [ "$alive" = yes ] && [ "$n" = "$MODS" ]
+      - name: Publish release
+        run: |
+          set -euo pipefail
+          cd dist; sha256sum Azahar-RF.AppImage > Azahar-RF.AppImage.sha256
+          name=mods-$(date -u +%Y%m%d)-$GITHUB_RUN_NUMBER
+          notes=$(printf 'Azahar RF [%s](https://github.com/%s/releases/tag/%s) for Linux arm64, with the Mods menu.\nRight-click a game > Mods...\n\nUpstream: %s\nKey: %s' "$TAG" "$UPSTREAM_REPO" "$TAG" "$SHA" "$KEY")
+          gh release create "$name" Azahar-RF.AppImage Azahar-RF.AppImage.sha256 --target "$GITHUB_SHA" \
+            --title "Azahar RF $TAG with Mods menu" --notes "$notes" --latest
+  report:
+    needs: [check, build, publish]
+    if: failure() && needs.check.outputs.key != ''
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: Azahar RF ${{ needs.check.outputs.tag }} could not be built (${{ needs.check.outputs.key }})
+        run: |
+          gh issue list --state all --limit 100 --json title -q '.[].title' | grep -xF "$TITLE" ||
+            gh issue create --title "$TITLE" --body "The last working version stays in use. Log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
