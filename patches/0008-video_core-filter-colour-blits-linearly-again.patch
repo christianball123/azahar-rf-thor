@@ -1,0 +1,78 @@
+From 00670d61fc16a10219de7461d10f2eafc3699759 Mon Sep 17 00:00:00 2001
+From: FeralAI <13342258+FeralAI@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 02:16:25 +0000
+Subject: video_core: filter colour blits linearly again
+
+d433dfded switched TextureRuntime::BlitTextures and Surface::BlitScale to
+nearest-neighbour. Games that draw something small and blit it up, like
+the background scenery in Metroid: Samus Returns' first area, now look
+blocky, worst when upscaling. Go back to linear filtering for colour
+surfaces, including blits this fork defers (RecordPendingBlit); depth,
+stencil and shadow maps stay nearest.
+---
+ src/video_core/renderer_opengl/gl_texture_runtime.cpp |  6 ++++--
+ src/video_core/renderer_vulkan/vk_texture_runtime.cpp | 10 ++++++----
+ 2 files changed, 10 insertions(+), 6 deletions(-)
+
+diff --git a/src/video_core/renderer_opengl/gl_texture_runtime.cpp b/src/video_core/renderer_opengl/gl_texture_runtime.cpp
+index d7ed98b93..a090ab647 100644
+--- a/src/video_core/renderer_opengl/gl_texture_runtime.cpp
++++ b/src/video_core/renderer_opengl/gl_texture_runtime.cpp
+@@ -348,7 +348,9 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
+     // Note: shadow map is treated as RGBA8 format in PICA, as well as in the rasterizer cache, but
+     // doing linear intepolation componentwise would cause incorrect value.
+     const GLbitfield buffer_mask = MakeBufferMask(source.type);
+-    constexpr GLenum filter = GL_NEAREST;
++    const bool is_shadow_map = True(source.flags & SurfaceFlagBits::ShadowSource);
++    const GLenum filter =
++        buffer_mask == GL_COLOR_BUFFER_BIT && !is_shadow_map ? GL_LINEAR : GL_NEAREST;
+     glBlitFramebuffer(blit.src_rect.left, blit.src_rect.bottom, blit.src_rect.right,
+                       blit.src_rect.top, blit.dst_rect.left, blit.dst_rect.bottom,
+                       blit.dst_rect.right, blit.dst_rect.top, buffer_mask, filter);
+@@ -689,7 +691,7 @@ void Surface::BlitScale(const VideoCore::TextureBlit& blit, bool up_scale) {
+     Attach(GL_DRAW_FRAMEBUFFER, blit.dst_level, blit.dst_layer, up_scale);
+ 
+     const GLenum buffer_mask = MakeBufferMask(type);
+-    constexpr GLenum filter = GL_NEAREST;
++    const GLenum filter = buffer_mask == GL_COLOR_BUFFER_BIT ? GL_LINEAR : GL_NEAREST;
+     glBlitFramebuffer(blit.src_rect.left, blit.src_rect.bottom, blit.src_rect.right,
+                       blit.src_rect.top, blit.dst_rect.left, blit.dst_rect.bottom,
+                       blit.dst_rect.right, blit.dst_rect.top, buffer_mask, filter);
+diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+index 3c90b97e5..5ab6f5e5d 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+@@ -1352,7 +1352,8 @@ const TextureRuntime::PendingBlit* TextureRuntime::FindBlitInto(u64 serial) cons
+ void TextureRuntime::RecordPendingBlit(const PendingBlit& pending) {
+     const RecordParams params = {
+         .aspect = pending.aspect,
+-        .filter = vk::Filter::eNearest,
++        // Only colour blits wait (see BlitTextures)
++        .filter = vk::Filter::eLinear,
+         .pipeline_flags = pending.stages,
+         .src_access = pending.src_access,
+         .dst_access = pending.dst_access,
+@@ -1892,7 +1893,7 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
+ 
+     const RecordParams params = {
+         .aspect = source.Aspect(),
+-        .filter = vk::Filter::eNearest,
++        .filter = MakeFilter(source.pixel_format),
+         .pipeline_flags = source.PipelineStageFlags() | dest.PipelineStageFlags(),
+         .src_access = source.AccessFlags(),
+         .dst_access = dest.AccessFlags(),
+@@ -3491,8 +3492,9 @@ void Surface::BlitScale(const VideoCore::TextureBlit& blit, bool up_scale) {
+         NoteAllWritten();
+     }
+ 
+-    scheduler.Record([src_image = Image(src_type), aspect = Aspect(), filter = vk::Filter::eNearest,
+-                      dst_image = Image(dst_type), blit](vk::CommandBuffer render_cmdbuf) {
++    scheduler.Record([src_image = Image(src_type), aspect = Aspect(),
++                      filter = MakeFilter(pixel_format), dst_image = Image(dst_type),
++                      blit](vk::CommandBuffer render_cmdbuf) {
+         const std::array source_offsets = {
+             vk::Offset3D{static_cast<s32>(blit.src_rect.left),
+                          static_cast<s32>(blit.src_rect.bottom), 0},
+-- 
+2.34.1
+

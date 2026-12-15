@@ -1,0 +1,60 @@
+From c997b1b3bfbd8c774880e208da9c9be3275b1b68 Mon Sep 17 00:00:00 2001
+From: FeralAI <13342258+FeralAI@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 02:16:35 +0000
+Subject: Fix the desktop Linux build
+
+core.cpp calls Core::NCE::NativeExecutionWanted() on every platform but
+included its header only where native execution is built. Also give two
+?: operands in program_analysis.cpp the same type, which GCC requires.
+---
+ src/core/core.cpp                        | 2 +-
+ src/video_core/pica/program_analysis.cpp | 8 ++++----
+ 2 files changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index 719bcae09..57a96c554 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -27,10 +27,10 @@
+ #include "core/hle/service/cam/cam.h"
+ #include "core/hle/service/hid/hid.h"
+ #include "core/hle/service/ir/ir_user.h"
++#include "core/arm/nce/nce_support.h"
+ #ifdef CITRA_NCE
+ #include "core/arm/nce/arm_nce.h"
+ #include "core/arm/nce/nce_session.h"
+-#include "core/arm/nce/nce_support.h"
+ #endif
+ #if CITRA_ARCH(x86_64) || CITRA_ARCH(arm64)
+ #include "core/arm/dynarmic/arm_dynarmic.h"
+diff --git a/src/video_core/pica/program_analysis.cpp b/src/video_core/pica/program_analysis.cpp
+index 82ae0388b..e8172c4ec 100644
+--- a/src/video_core/pica/program_analysis.cpp
++++ b/src/video_core/pica/program_analysis.cpp
+@@ -523,9 +523,9 @@ const ProgramAnalysis::UniformsThatMatter* ProgramAnalysis::FloatUniformsThatMat
+             const bool inverted = opcode.EffectiveOpCode() == OpCode::Id::MADI;
+             const Source s1 = source(instr.mad.GetSrc1(inverted), 0);
+             const Source s2 = source(instr.mad.GetSrc2(inverted),
+-                                     inverted ? 0 : instr.mad.address_register_index);
++                                     inverted ? 0u : instr.mad.address_register_index.Value());
+             const Source s3 = source(instr.mad.GetSrc3(inverted),
+-                                     inverted ? instr.mad.address_register_index : 0);
++                                     inverted ? instr.mad.address_register_index.Value() : 0u);
+             const std::array<u32, 4> pick1 = {static_cast<u32>(swizzle.src1_selector_0.Value()),
+                                               static_cast<u32>(swizzle.src1_selector_1.Value()),
+                                               static_cast<u32>(swizzle.src1_selector_2.Value()),
+@@ -559,9 +559,9 @@ const ProgramAnalysis::UniformsThatMatter* ProgramAnalysis::FloatUniformsThatMat
+         const SwizzlePattern swizzle = {swizzles[instr.common.operand_desc_id]};
+         const bool inverted = (opcode.GetInfo().subtype & OpCode::Info::SrcInversed) != 0;
+         const Source s1 = source(instr.common.GetSrc1(inverted),
+-                                 inverted ? 0 : instr.common.address_register_index);
++                                 inverted ? 0u : instr.common.address_register_index.Value());
+         const Source s2 = source(instr.common.GetSrc2(inverted),
+-                                 inverted ? instr.common.address_register_index : 0);
++                                 inverted ? instr.common.address_register_index.Value() : 0u);
+         const std::array<u32, 4> pick1 = {static_cast<u32>(swizzle.src1_selector_0.Value()),
+                                           static_cast<u32>(swizzle.src1_selector_1.Value()),
+                                           static_cast<u32>(swizzle.src1_selector_2.Value()),
+-- 
+2.34.1
+

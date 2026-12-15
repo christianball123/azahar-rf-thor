@@ -1,0 +1,39 @@
+From 60f89189ad5f7a50821f43aa5ea024d95ac6c2e5 Mon Sep 17 00:00:00 2001
+From: FeralAI <13342258+FeralAI@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 02:14:03 +0000
+Subject: video_core: present an image at every VBlank
+
+Skipping VBlanks whose screens didn't change (ShouldPresentImage) drops
+some games below their frame rate while emulation runs at full speed:
+Dragon Quest VIII ran at 45 FPS instead of 60. Present every VBlank, as
+upstream Azahar does.
+---
+ src/video_core/renderer_base.cpp | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/src/video_core/renderer_base.cpp b/src/video_core/renderer_base.cpp
+index e243aefe5..9b42ee38c 100644
+--- a/src/video_core/renderer_base.cpp
++++ b/src/video_core/renderer_base.cpp
+@@ -198,10 +198,14 @@ bool RendererBase::ShouldPresentImage() {
+         presented_secondary_layout = secondary;
+     }
+ 
+-    const bool requested = settings.screenshot_requested || settings.bg_color_update_requested ||
+-                           settings.shader_update_requested;
+-    return screen_changed || layout_changed || requested ||
+-           unchanged_vblanks >= MAX_UNCHANGED_VBLANKS;
++    // Present at every VBlank, as upstream does. Skipping unchanged images drops some games
++    // below their frame rate with the emulation at full speed (Dragon Quest VIII: 45 of 60).
++    [[maybe_unused]] const bool requested = settings.screenshot_requested ||
++                                            settings.bg_color_update_requested ||
++                                            settings.shader_update_requested;
++    [[maybe_unused]] const bool skip_allowed = !(screen_changed || layout_changed || requested ||
++                                                 unchanged_vblanks >= MAX_UNCHANGED_VBLANKS);
++    return true;
+ }
+ 
+ void RendererBase::EndFrame() {
+-- 
+2.34.1
+

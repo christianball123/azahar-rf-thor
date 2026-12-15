@@ -1,0 +1,1926 @@
+From 73dc2d75e251d7be113130f96cd35fac1bdffec5 Mon Sep 17 00:00:00 2001
+From: virtudude <virtudude@protonmail.com>
+Date: Sun, 30 Aug 2026 11:17:29 -0400
+Subject: qt: Add DRM lease output for the secondary screen
+
+Dual-screen handhelds usually run a compositor that manages only one
+output, leaving the second panel unusable as a normal window. When the
+compositor offers wp_drm_lease_device_v1, lease that panel and drive it
+directly: the bottom screen is presented through a VK_KHR_display
+swapchain and its touchscreen is read from evdev, while the top screen
+stays a regular window.
+
+The leased output is just another secondary EmuWindow, so it reuses the
+existing separate windows machinery, and it attaches automatically when
+a suitable display is present, matching the Android secondary display
+behavior. Rotation comes from the connector's panel orientation
+property, and only internal panels (DSI, eDP, LVDS, DPI) are
+auto-selected so a leasable headset offered by a desktop compositor is
+never taken.
+
+Linux and Vulkan only. The feature compiles out when wayland-client or
+libdrm are unavailable and falls back to the usual windowed output when
+no compositor offers the protocol. AZAHAR_DRM_LEASE=0 disables it, and
+AZAHAR_DRM_LEASE_CONNECTOR/_ROTATION/_TOUCH override the auto-detected
+connector, rotation and touch device.
+---
+Ported to Azahar RF (rfandango/azahar-rf), keeping its FFmpeg linking,
+touch press counter and draw_info.layer.
+
+ src/citra_qt/CMakeLists.txt                   |  52 +++
+ src/citra_qt/citra_qt.cpp                     |  66 +++-
+ src/citra_qt/citra_qt.h                       |   8 +
+ src/citra_qt/drm_lease/drm-lease-v1.xml       | 317 ++++++++++++++++
+ src/citra_qt/drm_lease/drm_lease_client.cpp   | 357 ++++++++++++++++++
+ src/citra_qt/drm_lease/drm_lease_client.h     |  80 ++++
+ src/citra_qt/drm_lease/drm_lease_touch.cpp    | 267 +++++++++++++
+ src/citra_qt/drm_lease/drm_lease_touch.h      |  43 +++
+ src/citra_qt/drm_lease/drm_lease_window.cpp   | 150 ++++++++
+ src/citra_qt/drm_lease/drm_lease_window.h     |  48 +++
+ src/core/frontend/emu_window.cpp              |  12 +-
+ src/core/frontend/emu_window.h                |  13 +-
+ src/core/frontend/framebuffer_layout.h        |   4 +
+ .../renderer_vulkan/renderer_vulkan.cpp       |  20 +-
+ .../renderer_vulkan/vk_instance.cpp           |   8 +-
+ src/video_core/renderer_vulkan/vk_instance.h  |   3 +-
+ .../renderer_vulkan/vk_platform.cpp           | 140 ++++++-
+ src/video_core/renderer_vulkan/vk_platform.h  |   2 +-
+ 18 files changed, 1570 insertions(+), 20 deletions(-)
+ create mode 100644 src/citra_qt/drm_lease/drm-lease-v1.xml
+ create mode 100644 src/citra_qt/drm_lease/drm_lease_client.cpp
+ create mode 100644 src/citra_qt/drm_lease/drm_lease_client.h
+ create mode 100644 src/citra_qt/drm_lease/drm_lease_touch.cpp
+ create mode 100644 src/citra_qt/drm_lease/drm_lease_touch.h
+ create mode 100644 src/citra_qt/drm_lease/drm_lease_window.cpp
+ create mode 100644 src/citra_qt/drm_lease/drm_lease_window.h
+
+diff --git a/src/citra_qt/CMakeLists.txt b/src/citra_qt/CMakeLists.txt
+index 8723f058a..031438867 100644
+--- a/src/citra_qt/CMakeLists.txt
++++ b/src/citra_qt/CMakeLists.txt
+@@ -372,6 +372,58 @@ if (ENABLE_FFMPEG)
+     target_include_directories(citra_qt PRIVATE ${FFMPEG_INCLUDE_DIRS})
+ endif()
+ 
++# Secondary screen on a DRM lease (drm-lease-v1 + VK_KHR_display + evdev touch).
++# Linux only; requires wayland-client, wayland-protocols, wayland-scanner, libdrm.
++if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ENABLE_VULKAN)
++    find_package(PkgConfig)
++    if (PkgConfig_FOUND)
++        pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
++        pkg_check_modules(LIBDRM IMPORTED_TARGET libdrm)
++        pkg_get_variable(WAYLAND_SCANNER wayland-scanner wayland_scanner)
++    endif()
++
++    if (WAYLAND_CLIENT_FOUND AND LIBDRM_FOUND AND WAYLAND_SCANNER)
++        # Vendored copy of the wayland-protocols staging XML so builds do not
++        # need wayland-protocols installed.
++        set(DRM_LEASE_XML "${CMAKE_CURRENT_SOURCE_DIR}/drm_lease/drm-lease-v1.xml")
++        set(DRM_LEASE_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/drm_lease")
++        file(MAKE_DIRECTORY "${DRM_LEASE_GEN_DIR}")
++        add_custom_command(
++            OUTPUT "${DRM_LEASE_GEN_DIR}/drm-lease-v1-client-protocol.h"
++                   "${DRM_LEASE_GEN_DIR}/drm-lease-v1-protocol.c"
++            COMMAND "${WAYLAND_SCANNER}" client-header "${DRM_LEASE_XML}"
++                    "${DRM_LEASE_GEN_DIR}/drm-lease-v1-client-protocol.h"
++            COMMAND "${WAYLAND_SCANNER}" private-code "${DRM_LEASE_XML}"
++                    "${DRM_LEASE_GEN_DIR}/drm-lease-v1-protocol.c"
++            DEPENDS "${DRM_LEASE_XML}"
++            VERBATIM
++        )
++        # Separate C-only library so the generated protocol code stays out of
++        # citra_qt's C++ precompiled headers.
++        add_library(drm_lease_protocol STATIC
++            "${DRM_LEASE_GEN_DIR}/drm-lease-v1-protocol.c"
++            "${DRM_LEASE_GEN_DIR}/drm-lease-v1-client-protocol.h"
++        )
++        target_link_libraries(drm_lease_protocol PRIVATE PkgConfig::WAYLAND_CLIENT)
++
++        target_sources(citra_qt PRIVATE
++            drm_lease/drm_lease_client.cpp
++            drm_lease/drm_lease_client.h
++            drm_lease/drm_lease_touch.cpp
++            drm_lease/drm_lease_touch.h
++            drm_lease/drm_lease_window.cpp
++            drm_lease/drm_lease_window.h
++        )
++        target_include_directories(citra_qt PRIVATE "${DRM_LEASE_GEN_DIR}")
++        target_link_libraries(citra_qt PRIVATE drm_lease_protocol PkgConfig::WAYLAND_CLIENT
++                                               PkgConfig::LIBDRM)
++        add_dependencies(citra_qt drm_lease_protocol)
++        target_compile_definitions(citra_qt PRIVATE -DENABLE_DRM_LEASE)
++        message(STATUS "DRM lease secondary screen support enabled")
++    else()
++        message(STATUS "DRM lease secondary screen support disabled (missing wayland/libdrm)")
++    endif()
++endif()
+ 
+ if (CITRA_USE_PRECOMPILED_HEADERS)
+     target_precompile_headers(citra_qt PRIVATE precompiled_headers.h)
+diff --git a/src/citra_qt/citra_qt.cpp b/src/citra_qt/citra_qt.cpp
+index ff26cc54c..71f42ef9f 100644
+--- a/src/citra_qt/citra_qt.cpp
++++ b/src/citra_qt/citra_qt.cpp
+@@ -43,6 +43,9 @@
+ #include "citra_qt/applets/mii_selector.h"
+ #include "citra_qt/applets/swkbd.h"
+ #include "citra_qt/bootmanager.h"
++#ifdef ENABLE_DRM_LEASE
++#include "citra_qt/drm_lease/drm_lease_window.h"
++#endif
+ #include "citra_qt/camera/qt_multimedia_camera.h"
+ #include "citra_qt/camera/still_image_camera.h"
+ #include "citra_qt/citra_qt.h"
+@@ -1479,16 +1482,64 @@ bool GMainWindow::LoadROM(const QString& filename) {
+         return false;
+     }
+ 
++#ifdef ENABLE_DRM_LEASE
++    // Route the bottom screen to a leased DRM connector when the compositor
++    // offers one via drm-lease-v1. Auto-selection takes internal panels only;
++    // AZAHAR_DRM_LEASE_CONNECTOR targets any connector, AZAHAR_DRM_LEASE=0
++    // disables.
++    drm_lease_window.reset();
++    const char* lease_env = std::getenv("AZAHAR_DRM_LEASE");
++    if (!(lease_env && std::strcmp(lease_env, "0") == 0) &&
++        Settings::GetWorkingGraphicsAPI() == Settings::GraphicsAPI::Vulkan) {
++        const char* connector = std::getenv("AZAHAR_DRM_LEASE_CONNECTOR");
++        const char* rotation_env = std::getenv("AZAHAR_DRM_LEASE_ROTATION");
++        const char* touch_device = std::getenv("AZAHAR_DRM_LEASE_TOUCH");
++        const bool explicit_connector = connector && connector[0] != '\0';
++        const int rotation = rotation_env ? std::atoi(rotation_env) : -1;
++
++        auto window = std::make_unique<Frontend::DrmLeaseWindow>();
++        if (window->Initialize(explicit_connector ? connector : "", rotation,
++                               touch_device ? touch_device : "auto", !explicit_connector)) {
++            drm_lease_window = std::move(window);
++            drm_lease_saved_layout = Settings::values.layout_option.GetValue();
++            Settings::values.layout_option.SetValue(Settings::LayoutOption::SeparateWindows);
++            // The Qt windows computed their layouts before the override.
++            render_window->OnFramebufferSizeChanged();
++            secondary_window->OnFramebufferSizeChanged();
++            LOG_INFO(Frontend, "Bottom screen routed to DRM lease output");
++        } else if (explicit_connector) {
++            LOG_ERROR(Frontend, "DRM lease connector '{}' unavailable, using the Qt window",
++                      connector);
++        }
++    }
++#endif
++
+     const auto scope = render_window->Acquire();
+ 
+     if (!UISettings::values.inserted_cartridge.GetValue().empty()) {
+         system.InsertCartridge(UISettings::values.inserted_cartridge.GetValue());
+     }
+ 
++    Frontend::EmuWindow* secondary_emu_window = secondary_window;
++#ifdef ENABLE_DRM_LEASE
++    if (drm_lease_window) {
++        secondary_emu_window = drm_lease_window.get();
++    }
++#endif
+     const Core::System::ResultStatus result{
+-        system.Load(*render_window, filename.toStdString(), secondary_window)};
++        system.Load(*render_window, filename.toStdString(), secondary_emu_window)};
+ 
+     if (result != Core::System::ResultStatus::Success) {
++#ifdef ENABLE_DRM_LEASE
++        // Emulation never starts, so ShutdownGame will not release the lease
++        // or the touch grab, and the layout override must not stick.
++        if (drm_lease_window) {
++            drm_lease_window.reset();
++            Settings::values.layout_option.SetValue(drm_lease_saved_layout);
++            render_window->OnFramebufferSizeChanged();
++            secondary_window->OnFramebufferSizeChanged();
++        }
++#endif
+         QString invalid_format = tr("Invalid application format");
+         QString invalid_format_description =
+             tr("The application file format not supported.<br>Please make sure you are using one "
+@@ -1821,6 +1872,13 @@ void GMainWindow::ShutdownGame() {
+ 
+     render_window->hide();
+     secondary_window->hide();
++#ifdef ENABLE_DRM_LEASE
++    // Return the lease (and the touch grab) to the compositor.
++    if (drm_lease_window) {
++        drm_lease_window.reset();
++        Settings::values.layout_option.SetValue(drm_lease_saved_layout);
++    }
++#endif
+     loading_screen->hide();
+     loading_screen->Clear();
+ 
+@@ -2943,6 +3001,12 @@ void GMainWindow::UpdateSecondaryWindowVisibility() {
+     if (!emulation_running) {
+         return;
+     }
++#ifdef ENABLE_DRM_LEASE
++    if (drm_lease_window) {
++        secondary_window->hide();
++        return;
++    }
++#endif
+     if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows) {
+         secondary_window->restoreGeometry(UISettings::values.secondarywindow_geometry);
+         secondary_window->show();
+diff --git a/src/citra_qt/citra_qt.h b/src/citra_qt/citra_qt.h
+index de46eefad..fb0432f74 100644
+--- a/src/citra_qt/citra_qt.h
++++ b/src/citra_qt/citra_qt.h
+@@ -46,6 +46,10 @@ class GraphicsBreakPointsWidget;
+ class GraphicsTracingWidget;
+ class GraphicsVertexShaderWidget;
+ class GRenderWindow;
++
++namespace Frontend {
++class DrmLeaseWindow;
++}
+ class IPCRecorderWidget;
+ class LLEServiceModulesWidget;
+ class LoadingScreen;
+@@ -374,6 +378,10 @@ private:
+     GApplicationEventFilter* filter = new GApplicationEventFilter();
+     GRenderWindow* render_window;
+     GRenderWindow* secondary_window;
++#ifdef ENABLE_DRM_LEASE
++    std::unique_ptr<Frontend::DrmLeaseWindow> drm_lease_window;
++    Settings::LayoutOption drm_lease_saved_layout{};
++#endif
+ 
+     GameListPlaceholder* game_list_placeholder;
+     LoadingScreen* loading_screen;
+diff --git a/src/citra_qt/drm_lease/drm-lease-v1.xml b/src/citra_qt/drm_lease/drm-lease-v1.xml
+new file mode 100644
+index 000000000..1fca53828
+--- /dev/null
++++ b/src/citra_qt/drm_lease/drm-lease-v1.xml
+@@ -0,0 +1,317 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="drm_lease_v1">
++  <copyright>
++    Copyright © 2018 NXP
++    Copyright © 2019 Status Research &amp; Development GmbH.
++    Copyright © 2021 Xaver Hugl
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <interface name="wp_drm_lease_device_v1" version="1">
++    <description summary="lease device">
++      This protocol is used by Wayland compositors which act as Direct
++      Rendering Manager (DRM) masters to lease DRM resources to Wayland
++      clients.
++
++      The compositor will advertise one wp_drm_lease_device_v1 global for each
++      DRM node. Some time after a client binds to the wp_drm_lease_device_v1
++      global, the compositor will send a drm_fd event followed by zero, one or
++      more connector events. After all currently available connectors have been
++      sent, the compositor will send a wp_drm_lease_device_v1.done event.
++
++      When the list of connectors available for lease changes the compositor
++      will send wp_drm_lease_device_v1.connector events for added connectors and
++      wp_drm_lease_connector_v1.withdrawn events for removed connectors,
++      followed by a wp_drm_lease_device_v1.done event.
++
++      The compositor will indicate when a device is gone by removing the global
++      via a wl_registry.global_remove event. Upon receiving this event, the
++      client should destroy any matching wp_drm_lease_device_v1 object.
++
++      To destroy a wp_drm_lease_device_v1 object, the client must first issue
++      a release request. Upon receiving this request, the compositor will
++      immediately send a released event and destroy the object. The client must
++      continue to process and discard drm_fd and connector events until it
++      receives the released event. Upon receiving the released event, the
++      client can safely cleanup any client-side resources.
++
++      Warning! The protocol described in this file is currently in the testing
++      phase. Backward compatible changes may be added together with the
++      corresponding interface version bump. Backward incompatible changes can
++      only be done by creating a new major version of the extension.
++    </description>
++
++    <request name="create_lease_request">
++      <description summary="create a lease request object">
++        Creates a lease request object.
++
++        See the documentation for wp_drm_lease_request_v1 for details.
++      </description>
++      <arg name="id" type="new_id" interface="wp_drm_lease_request_v1" />
++    </request>
++
++    <request name="release">
++      <description summary="release this object">
++        Indicates the client no longer wishes to use this object. In response
++        the compositor will immediately send the released event and destroy
++        this object. It can however not guarantee that the client won't receive
++        connector events before the released event. The client must not send any
++        requests after this one, doing so will raise a wl_display error.
++        Existing connectors, lease request and leases will not be affected.
++      </description>
++    </request>
++
++    <event name="drm_fd">
++      <description summary="open a non-master fd for this DRM node">
++        The compositor will send this event when the wp_drm_lease_device_v1
++        global is bound, although there are no guarantees as to how long this
++        takes - the compositor might need to wait until regaining DRM master.
++        The included fd is a non-master DRM file descriptor opened for this
++        device and the compositor must not authenticate it.
++        The purpose of this event is to give the client the ability to
++        query DRM and discover information which may help them pick the
++        appropriate DRM device or select the appropriate connectors therein.
++      </description>
++      <arg name="fd" type="fd" summary="DRM file descriptor" />
++    </event>
++
++    <event name="connector">
++      <description summary="advertise connectors available for leases">
++        The compositor will use this event to advertise connectors available for
++        lease by clients. This object may be passed into a lease request to
++        indicate the client would like to lease that connector, see
++        wp_drm_lease_request_v1.request_connector for details. While the
++        compositor will make a best effort to not send disconnected connectors,
++        no guarantees can be made.
++
++        The compositor must send the drm_fd event before sending connectors.
++        After the drm_fd event it will send all available connectors but may
++        send additional connectors at any time.
++      </description>
++      <arg name="id" type="new_id" interface="wp_drm_lease_connector_v1" />
++    </event>
++
++    <event name="done">
++      <description summary="signals grouping of connectors">
++        The compositor will send this event to indicate that it has sent all
++        currently available connectors after the client binds to the global or
++        when it updates the connector list, for example on hotplug, drm master
++        change or when a leased connector becomes available again. It will
++        similarly send this event to group wp_drm_lease_connector_v1.withdrawn
++        events of connectors of this device.
++      </description>
++    </event>
++
++    <event name="released" type="destructor">
++      <description summary="the compositor has finished using the device">
++        This event is sent in response to the release request and indicates
++        that the compositor is done sending connector events.
++        The compositor will destroy this object immediately after sending the
++        event and it will become invalid. The client should release any
++        resources associated with this device after receiving this event.
++      </description>
++    </event>
++  </interface>
++
++  <interface name="wp_drm_lease_connector_v1" version="1">
++    <description summary="a leasable DRM connector">
++      Represents a DRM connector which is available for lease. These objects are
++      created via wp_drm_lease_device_v1.connector events, and should be passed
++      to lease requests via wp_drm_lease_request_v1.request_connector.
++      Immediately after the wp_drm_lease_connector_v1 object is created the
++      compositor will send a name, a description, a connector_id and a done
++      event. When the description is updated the compositor will send a
++      description event followed by a done event.
++    </description>
++
++    <event name="name">
++      <description summary="name">
++        The compositor sends this event once the connector is created to
++        indicate the name of this connector. This will not change for the
++        duration of the Wayland session, but is not guaranteed to be consistent
++        between sessions.
++
++        If the compositor supports wl_output version 4 and this connector
++        corresponds to a wl_output, the compositor should use the same name as
++        for the wl_output.
++      </description>
++      <arg name="name" type="string" summary="connector name" />
++    </event>
++
++    <event name="description">
++      <description summary="description">
++        The compositor sends this event once the connector is created to provide
++        a human-readable description for this connector, which may be presented
++        to the user. The compositor may send this event multiple times over the
++        lifetime of this object to reflect changes in the description.
++      </description>
++      <arg name="description" type="string" summary="connector description" />
++    </event>
++
++    <event name="connector_id">
++      <description summary="connector_id">
++        The compositor sends this event once the connector is created to
++        indicate the DRM object ID which represents the underlying connector
++        that is being offered. Note that the final lease may include additional
++        object IDs, such as CRTCs and planes.
++      </description>
++      <arg name="connector_id" type="uint" summary="DRM connector ID" />
++    </event>
++
++    <event name="done">
++      <description summary="all properties have been sent">
++        This event is sent after all properties of a connector have been sent.
++        This allows changes to the properties to be seen as atomic even if they
++        happen via multiple events.
++      </description>
++    </event>
++
++    <event name="withdrawn">
++      <description summary="lease offer withdrawn">
++        Sent to indicate that the compositor will no longer honor requests for
++        DRM leases which include this connector. The client may still issue a
++        lease request including this connector, but the compositor will send
++        wp_drm_lease_v1.finished without issuing a lease fd. Compositors are
++        encouraged to send this event when they lose access to connector, for
++        example when the connector is hot-unplugged, when the connector gets
++        leased to a client or when the compositor loses DRM master.
++
++        If a client holds a lease for the connector, the status of the lease
++        remains the same. The client should destroy the object after receiving
++        this event.
++      </description>
++    </event>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy connector">
++        The client may send this request to indicate that it will not use this
++        connector. Clients are encouraged to send this after receiving the
++        "withdrawn" event so that the server can release the resources
++        associated with this connector offer. Neither existing lease requests
++        nor leases will be affected.
++      </description>
++    </request>
++  </interface>
++
++  <interface name="wp_drm_lease_request_v1" version="1">
++    <description summary="DRM lease request">
++      A client that wishes to lease DRM resources will attach the list of
++      connectors advertised with wp_drm_lease_device_v1.connector that they
++      wish to lease, then use wp_drm_lease_request_v1.submit to submit the
++      request.
++    </description>
++
++    <enum name="error">
++      <entry name="wrong_device" value="0"
++             summary="requested a connector from a different lease device"/>
++      <entry name="duplicate_connector" value="1"
++             summary="requested a connector twice"/>
++      <entry name="empty_lease" value="2"
++             summary="requested a lease without requesting a connector"/>
++    </enum>
++
++    <request name="request_connector">
++      <description summary="request a connector for this lease">
++        Indicates that the client would like to lease the given connector.
++        This is only used as a suggestion, the compositor may choose to
++        include any resources in the lease it issues, or change the set of
++        leased resources at any time. Compositors are however encouraged to
++        include the requested connector and other resources necessary
++        to drive the connected output in the lease.
++
++        Requesting a connector that was created from a different lease device
++        than this lease request raises the wrong_device error. Requesting a
++        connector twice will raise the duplicate_connector error.
++      </description>
++      <arg name="connector" type="object"
++           interface="wp_drm_lease_connector_v1" />
++    </request>
++
++    <request name="submit" type="destructor">
++      <description summary="submit the lease request">
++        Submits the lease request and creates a new wp_drm_lease_v1 object.
++        After calling submit the compositor will immediately destroy this
++        object, issuing any more requests will cause a wl_display error.
++        The compositor doesn't make any guarantees about the events of the
++        lease object, clients cannot expect an immediate response.
++        Not requesting any connectors before submitting the lease request
++        will raise the empty_lease error.
++      </description>
++      <arg name="id" type="new_id" interface="wp_drm_lease_v1" />
++    </request>
++  </interface>
++
++  <interface name="wp_drm_lease_v1" version="1">
++    <description summary="a DRM lease">
++      A DRM lease object is used to transfer the DRM file descriptor to the
++      client and manage the lifetime of the lease.
++
++      Some time after the wp_drm_lease_v1 object is created, the compositor
++      will reply with the lease request's result. If the lease request is
++      granted, the compositor will send a lease_fd event. If the lease request
++      is denied, the compositor will send a finished event without a lease_fd
++      event.
++    </description>
++
++    <event name="lease_fd">
++      <description summary="shares the DRM file descriptor">
++        This event returns a file descriptor suitable for use with DRM-related
++        ioctls. The client should use drmModeGetLease to enumerate the DRM
++        objects which have been leased to them. The compositor guarantees it
++        will not use the leased DRM objects itself until it sends the finished
++        event. If the compositor cannot or will not grant a lease for the
++        requested connectors, it will not send this event, instead sending the
++        finished event.
++
++        The compositor will send this event at most once during this objects
++        lifetime.
++      </description>
++      <arg name="leased_fd" type="fd" summary="leased DRM file descriptor" />
++    </event>
++
++    <event name="finished">
++      <description summary="sent when the lease has been revoked">
++        The compositor uses this event to either reject a lease request, or if
++        it previously sent a lease_fd, to notify the client that the lease has
++        been revoked. If the client requires a new lease, they should destroy
++        this object and submit a new lease request. The compositor will send
++        no further events for this object after sending the finish event.
++        Compositors should revoke the lease when any of the leased resources
++        become unavailable, namely when a hot-unplug occurs or when the
++        compositor loses DRM master. Compositors may advertise the connector
++        for leasing again, if the resource is available, by sending the
++        connector event through the wp_drm_lease_device_v1 interface.
++      </description>
++    </event>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroys the lease object">
++        The client should send this to indicate that it no longer wishes to use
++        this lease. The compositor should use drmModeRevokeLease on the
++        appropriate file descriptor, if necessary.
++
++        Upon destruction, the compositor should advertise the connector for
++        leasing again by sending the connector event through the
++        wp_drm_lease_device_v1 interface.
++      </description>
++    </request>
++  </interface>
++</protocol>
+diff --git a/src/citra_qt/drm_lease/drm_lease_client.cpp b/src/citra_qt/drm_lease/drm_lease_client.cpp
+new file mode 100644
+index 000000000..c882856c9
+--- /dev/null
++++ b/src/citra_qt/drm_lease/drm_lease_client.cpp
+@@ -0,0 +1,357 @@
++// Copyright 2026 Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++#include <cerrno>
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
++#include <poll.h>
++#include <unistd.h>
++#include <wayland-client.h>
++
++#include "citra_qt/drm_lease/drm_lease_client.h"
++#include "common/logging/log.h"
++#include "drm-lease-v1-client-protocol.h"
++
++namespace Frontend {
++
++struct DrmLeaseClientCallbacks {
++    static void RegistryGlobal(void* data, wl_registry* registry, u32 name, const char* interface,
++                               u32 version) {
++        auto* client = static_cast<DrmLeaseClient*>(data);
++        if (std::strcmp(interface, wp_drm_lease_device_v1_interface.name) == 0) {
++            // One global per DRM node; only the first is used.
++            if (client->device) {
++                LOG_INFO(Frontend, "drm-lease: ignoring additional lease device global");
++                return;
++            }
++            client->device = static_cast<wp_drm_lease_device_v1*>(
++                wl_registry_bind(registry, name, &wp_drm_lease_device_v1_interface, 1u));
++        }
++    }
++
++    static void RegistryGlobalRemove(void* data, wl_registry* registry, u32 name) {}
++
++    static void DeviceDrmFd(void* data, wp_drm_lease_device_v1* device, s32 fd) {
++        auto* client = static_cast<DrmLeaseClient*>(data);
++        // Only needed for enumeration; the mode is read from the lease fd.
++        client->enum_fd = fd;
++    }
++
++    static void DeviceConnector(void* data, wp_drm_lease_device_v1* device,
++                                wp_drm_lease_connector_v1* connector) {
++        auto* client = static_cast<DrmLeaseClient*>(data);
++        client->connectors.push_back({.handle = connector});
++        wp_drm_lease_connector_v1_add_listener(connector, &connector_listener, data);
++    }
++
++    static void DeviceDone(void* data, wp_drm_lease_device_v1* device) {
++        static_cast<DrmLeaseClient*>(data)->device_done = true;
++    }
++
++    static void DeviceReleased(void* data, wp_drm_lease_device_v1* device) {}
++
++    static DrmLeaseClient::ConnectorOffer* FindOffer(DrmLeaseClient* client,
++                                                     wp_drm_lease_connector_v1* connector) {
++        for (auto& offer : client->connectors) {
++            if (offer.handle == connector) {
++                return &offer;
++            }
++        }
++        return nullptr;
++    }
++
++    static void ConnectorName(void* data, wp_drm_lease_connector_v1* connector, const char* name) {
++        auto* client = static_cast<DrmLeaseClient*>(data);
++        if (auto* offer = FindOffer(client, connector)) {
++            offer->name = name;
++        }
++    }
++
++    static void ConnectorDescription(void* data, wp_drm_lease_connector_v1* connector,
++                                     const char* description) {
++        auto* client = static_cast<DrmLeaseClient*>(data);
++        if (auto* offer = FindOffer(client, connector)) {
++            offer->description = description;
++        }
++    }
++
++    static void ConnectorConnectorId(void* data, wp_drm_lease_connector_v1* connector,
++                                     u32 connector_id) {
++        auto* client = static_cast<DrmLeaseClient*>(data);
++        if (auto* offer = FindOffer(client, connector)) {
++            offer->connector_id = connector_id;
++        }
++    }
++
++    static void ConnectorDone(void* data, wp_drm_lease_connector_v1* connector) {
++        auto* client = static_cast<DrmLeaseClient*>(data);
++        if (auto* offer = FindOffer(client, connector)) {
++            offer->done = true;
++        }
++    }
++
++    static void ConnectorWithdrawn(void* data, wp_drm_lease_connector_v1* connector) {
++        auto* client = static_cast<DrmLeaseClient*>(data);
++        if (auto* offer = FindOffer(client, connector)) {
++            offer->done = false;
++            offer->connector_id = 0;
++        }
++    }
++
++    static void LeaseFd(void* data, wp_drm_lease_v1* lease, s32 leased_fd) {
++        static_cast<DrmLeaseClient*>(data)->lease_fd = leased_fd;
++    }
++
++    static void LeaseFinished(void* data, wp_drm_lease_v1* lease) {
++        auto* client = static_cast<DrmLeaseClient*>(data);
++        client->lease_finished = true;
++        LOG_WARNING(Frontend, "DRM lease finished by compositor");
++    }
++
++    static constexpr wl_registry_listener registry_listener = {
++        .global = RegistryGlobal,
++        .global_remove = RegistryGlobalRemove,
++    };
++
++    static constexpr wp_drm_lease_device_v1_listener device_listener = {
++        .drm_fd = DeviceDrmFd,
++        .connector = DeviceConnector,
++        .done = DeviceDone,
++        .released = DeviceReleased,
++    };
++
++    static constexpr wp_drm_lease_connector_v1_listener connector_listener = {
++        .name = ConnectorName,
++        .description = ConnectorDescription,
++        .connector_id = ConnectorConnectorId,
++        .done = ConnectorDone,
++        .withdrawn = ConnectorWithdrawn,
++    };
++
++    static constexpr wp_drm_lease_v1_listener lease_listener = {
++        .lease_fd = LeaseFd,
++        .finished = LeaseFinished,
++    };
++};
++
++DrmLeaseClient::DrmLeaseClient() = default;
++
++bool DrmLeaseClient::DispatchUntil(const std::function<bool()>& condition, int timeout_ms) {
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
++    while (!condition()) {
++        while (wl_display_prepare_read(display) != 0) {
++            if (wl_display_dispatch_pending(display) < 0) {
++                return false;
++            }
++        }
++        // Draining the queue above may have satisfied the condition.
++        if (condition()) {
++            wl_display_cancel_read(display);
++            return true;
++        }
++        short poll_events = POLLIN;
++        if (wl_display_flush(display) < 0) {
++            if (errno != EAGAIN) {
++                wl_display_cancel_read(display);
++                return false;
++            }
++            // Incomplete flush: the request the server must answer may still
++            // be buffered, so wake on writability and retry.
++            poll_events |= POLLOUT;
++        }
++        const auto now = std::chrono::steady_clock::now();
++        if (now >= deadline) {
++            wl_display_cancel_read(display);
++            return condition();
++        }
++        const int remaining = static_cast<int>(
++            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
++        pollfd pfd{.fd = wl_display_get_fd(display), .events = poll_events, .revents = 0};
++        const int ret = poll(&pfd, 1, std::max(remaining, 1));
++        if (ret < 0 && errno != EINTR) {
++            wl_display_cancel_read(display);
++            return false;
++        }
++        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
++            wl_display_cancel_read(display);
++            return false;
++        }
++        if (ret > 0 && (pfd.revents & POLLIN)) {
++            if (wl_display_read_events(display) < 0) {
++                return false;
++            }
++        } else {
++            wl_display_cancel_read(display);
++        }
++        if (wl_display_dispatch_pending(display) < 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
++void DrmLeaseClient::PumpEvents() {
++    if (!display || pump_dead) {
++        return;
++    }
++    const auto fail = [this] {
++        LOG_WARNING(Frontend, "drm-lease: Wayland connection failed, event pump disabled");
++        pump_dead = true;
++    };
++    while (wl_display_prepare_read(display) != 0) {
++        if (wl_display_dispatch_pending(display) < 0) {
++            return fail();
++        }
++    }
++    if (wl_display_flush(display) < 0 && errno != EAGAIN) {
++        wl_display_cancel_read(display);
++        return fail();
++    }
++    pollfd pfd{.fd = wl_display_get_fd(display), .events = POLLIN, .revents = 0};
++    const int ret = poll(&pfd, 1, 0);
++    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
++        wl_display_cancel_read(display);
++        return fail();
++    }
++    if (ret > 0 && (pfd.revents & POLLIN)) {
++        if (wl_display_read_events(display) < 0) {
++            return fail();
++        }
++    } else {
++        wl_display_cancel_read(display);
++        if (ret < 0 && errno != EINTR) {
++            return fail();
++        }
++    }
++    if (wl_display_dispatch_pending(display) < 0) {
++        return fail();
++    }
++}
++
++DrmLeaseClient::~DrmLeaseClient() {
++    if (lease) {
++        wp_drm_lease_v1_destroy(lease);
++    }
++    for (auto& offer : connectors) {
++        wp_drm_lease_connector_v1_destroy(offer.handle);
++    }
++    if (device) {
++        // No roundtrip: after a timeout the compositor may be stalled, and
++        // disconnecting releases everything server-side anyway.
++        wp_drm_lease_device_v1_release(device);
++        wl_display_flush(display);
++        wp_drm_lease_device_v1_destroy(device);
++    }
++    if (registry) {
++        wl_registry_destroy(registry);
++    }
++    if (display) {
++        wl_display_disconnect(display);
++    }
++    if (enum_fd >= 0) {
++        close(enum_fd);
++    }
++    if (lease_fd >= 0) {
++        close(lease_fd);
++    }
++}
++
++namespace {
++bool IsInternalConnector(const std::string& name) {
++    for (const char* prefix : {"DSI-", "eDP-", "LVDS-", "DPI-"}) {
++        if (name.rfind(prefix, 0) == 0) {
++            return true;
++        }
++    }
++    return false;
++}
++} // namespace
++
++bool DrmLeaseClient::Acquire(const std::string& connector_name, bool internal_only) {
++    // Gamescope sessions hide WAYLAND_DISPLAY from clients so games pick
++    // X11, and provide the compositor socket via GAMESCOPE_WAYLAND_DISPLAY.
++    // Prefer it: with WAYLAND_DISPLAY unset, the default connection could
++    // reach an outer compositor that does not lease.
++    if (const char* gamescope_display = std::getenv("GAMESCOPE_WAYLAND_DISPLAY")) {
++        display = wl_display_connect(gamescope_display);
++    }
++    if (!display) {
++        display = wl_display_connect(nullptr);
++    }
++    if (!display) {
++        LOG_INFO(Frontend, "drm-lease: no Wayland display, not using a leased output");
++        return false;
++    }
++
++    registry = wl_display_get_registry(display);
++    wl_registry_add_listener(registry, &DrmLeaseClientCallbacks::registry_listener, this);
++    wl_display_roundtrip(display);
++
++    if (!device) {
++        LOG_INFO(Frontend, "drm-lease: compositor does not offer wp_drm_lease_device_v1");
++        return false;
++    }
++
++    wp_drm_lease_device_v1_add_listener(device, &DrmLeaseClientCallbacks::device_listener, this);
++    // Initial enumeration may arrive well after binding (e.g. while the
++    // compositor regains DRM master); wait for the device done event.
++    if (!DispatchUntil([this] { return device_done; }, 5000)) {
++        LOG_INFO(Frontend, "drm-lease: lease device never finished enumeration");
++        return false;
++    }
++
++    const ConnectorOffer* chosen = nullptr;
++    for (const auto& offer : connectors) {
++        if (!offer.done) {
++            continue;
++        }
++        if (!connector_name.empty()) {
++            if (offer.name == connector_name) {
++                chosen = &offer;
++                break;
++            }
++        } else if (!internal_only || IsInternalConnector(offer.name)) {
++            chosen = &offer;
++            break;
++        }
++    }
++    if (!chosen) {
++        LOG_INFO(Frontend, "drm-lease: no eligible connector offered (wanted '{}', {} offered)",
++                 connector_name.empty() ? "any internal" : connector_name, connectors.size());
++        return false;
++    }
++
++    // Snapshot before dispatching further: the dispatch below may
++    // reallocate the offer vector, and a withdrawn event clears the offer's
++    // fields without invalidating a granted lease.
++    const std::string chosen_name = chosen->name;
++    const u32 chosen_id = chosen->connector_id;
++    wp_drm_lease_connector_v1* const chosen_handle = chosen->handle;
++    chosen = nullptr;
++
++    LOG_INFO(Frontend, "drm-lease: requesting connector '{}' (id {})", chosen_name, chosen_id);
++
++    wp_drm_lease_request_v1* request = wp_drm_lease_device_v1_create_lease_request(device);
++    wp_drm_lease_request_v1_request_connector(request, chosen_handle);
++    lease = wp_drm_lease_request_v1_submit(request);
++    wp_drm_lease_v1_add_listener(lease, &DrmLeaseClientCallbacks::lease_listener, this);
++
++    if (!DispatchUntil([this] { return lease_fd >= 0 || lease_finished; }, 5000)) {
++        LOG_ERROR(Frontend, "drm-lease: no lease response from the compositor");
++        return false;
++    }
++
++    if (lease_finished || lease_fd < 0) {
++        LOG_ERROR(Frontend, "drm-lease: compositor rejected the lease request");
++        return false;
++    }
++
++    leased_connector_id = chosen_id;
++    LOG_INFO(Frontend, "drm-lease: acquired lease fd {} for connector {}", lease_fd,
++             leased_connector_id);
++    return true;
++}
++
++} // namespace Frontend
+diff --git a/src/citra_qt/drm_lease/drm_lease_client.h b/src/citra_qt/drm_lease/drm_lease_client.h
+new file mode 100644
+index 000000000..0a50caf5b
+--- /dev/null
++++ b/src/citra_qt/drm_lease/drm_lease_client.h
+@@ -0,0 +1,80 @@
++// Copyright 2026 Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++#pragma once
++
++#include <functional>
++#include <string>
++#include <vector>
++#include "common/common_types.h"
++
++struct wl_display;
++struct wl_registry;
++struct wp_drm_lease_device_v1;
++struct wp_drm_lease_connector_v1;
++struct wp_drm_lease_v1;
++
++namespace Frontend {
++
++/// Client for the drm-lease-v1 Wayland protocol. Connects to the compositor
++/// on a dedicated wl_display, leases a connector and hands out the lease fd.
++class DrmLeaseClient {
++public:
++    DrmLeaseClient();
++    ~DrmLeaseClient();
++
++    DrmLeaseClient(const DrmLeaseClient&) = delete;
++    DrmLeaseClient& operator=(const DrmLeaseClient&) = delete;
++
++    /// Leases a connector from the compositor. connector_name selects a
++    /// specific offer; when empty, the first eligible offer is used, where
++    /// internal_only restricts eligibility to internal panel types
++    /// (DSI/eDP/LVDS/DPI) so auto-detection cannot grab an external display
++    /// or VR headset. Blocks until the compositor answers.
++    bool Acquire(const std::string& connector_name, bool internal_only);
++
++    /// Non-blocking dispatch so compositor events (notably finished) are
++    /// observed while the lease is held. Call regularly.
++    void PumpEvents();
++
++private:
++    /// Dispatches until condition() holds or timeout_ms elapses. Returns the
++    /// final condition state; false also on connection failure.
++    bool DispatchUntil(const std::function<bool()>& condition, int timeout_ms);
++
++public:
++    int GetLeaseFd() const {
++        return lease_fd;
++    }
++
++    u32 GetConnectorId() const {
++        return leased_connector_id;
++    }
++
++    struct ConnectorOffer {
++        wp_drm_lease_connector_v1* handle = nullptr;
++        std::string name;
++        std::string description;
++        u32 connector_id = 0;
++        bool done = false;
++    };
++
++private:
++    friend struct DrmLeaseClientCallbacks;
++
++    wl_display* display = nullptr;
++    wl_registry* registry = nullptr;
++    wp_drm_lease_device_v1* device = nullptr;
++    wp_drm_lease_v1* lease = nullptr;
++
++    std::vector<ConnectorOffer> connectors;
++    int enum_fd = -1;
++    int lease_fd = -1;
++    u32 leased_connector_id = 0;
++    bool device_done = false;
++    bool lease_finished = false;
++    bool pump_dead = false;
++};
++
++} // namespace Frontend
+diff --git a/src/citra_qt/drm_lease/drm_lease_touch.cpp b/src/citra_qt/drm_lease/drm_lease_touch.cpp
+new file mode 100644
+index 000000000..a6300405a
+--- /dev/null
++++ b/src/citra_qt/drm_lease/drm_lease_touch.cpp
+@@ -0,0 +1,267 @@
++// Copyright 2026 Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
++#include <optional>
++#include <utility>
++#include <vector>
++#include <dirent.h>
++#include <fcntl.h>
++#include <linux/input.h>
++#include <poll.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#include "citra_qt/drm_lease/drm_lease_touch.h"
++#include "common/logging/log.h"
++#include "core/frontend/emu_window.h"
++
++namespace Frontend {
++
++namespace {
++
++bool HasBit(const u8* bits, unsigned bit) {
++    return bits[bit / 8] & (1 << (bit % 8));
++}
++
++bool IsDirectTouchDevice(int fd) {
++    u8 props[INPUT_PROP_MAX / 8 + 1]{};
++    u8 abs_bits[ABS_MAX / 8 + 1]{};
++    if (ioctl(fd, EVIOCGPROP(sizeof(props)), props) < 0 ||
++        ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) < 0) {
++        return false;
++    }
++    return HasBit(props, INPUT_PROP_DIRECT) && HasBit(abs_bits, ABS_MT_POSITION_X);
++}
++
++// name set: return the direct-touch device with that evdev name. name
++// empty: return the only direct-touch device; with several, a unique
++// device named like the bottom screen wins, otherwise refuse to guess.
++std::optional<std::string> FindDirectTouchDevice(const std::string& name) {
++    std::vector<std::pair<std::string, std::string>> candidates; // path, evdev name
++    DIR* dir = opendir("/dev/input");
++    if (!dir) {
++        return std::nullopt;
++    }
++    while (dirent* entry = readdir(dir)) {
++        if (std::strncmp(entry->d_name, "event", 5) != 0) {
++            continue;
++        }
++        const std::string path = std::string("/dev/input/") + entry->d_name;
++        const int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++        if (fd < 0) {
++            continue;
++        }
++        char device_name[80]{};
++        if (IsDirectTouchDevice(fd)) {
++            ioctl(fd, EVIOCGNAME(sizeof(device_name) - 1), device_name);
++            candidates.emplace_back(path, device_name);
++        }
++        close(fd);
++    }
++    closedir(dir);
++
++    if (!name.empty()) {
++        for (const auto& [path, dev_name] : candidates) {
++            if (dev_name == name) {
++                return path;
++            }
++        }
++        return std::nullopt;
++    }
++    if (candidates.size() == 1) {
++        return candidates.front().first;
++    }
++    std::optional<std::string> bottom;
++    for (const auto& [path, dev_name] : candidates) {
++        if (dev_name.find("bottom") != std::string::npos) {
++            if (bottom) {
++                bottom.reset();
++                break;
++            }
++            bottom = path;
++        }
++    }
++    if (bottom) {
++        return bottom;
++    }
++    LOG_ERROR(Frontend,
++              "drm-lease touch: {} touch devices found and none is unambiguous, set "
++              "AZAHAR_DRM_LEASE_TOUCH explicitly",
++              candidates.size());
++    return std::nullopt;
++}
++
++} // namespace
++
++namespace {
++bool EnvFlag(const char* name) {
++    const char* value = std::getenv(name);
++    return value && value[0] != '\0' && value[0] != '0';
++}
++} // namespace
++
++DrmLeaseTouch::DrmLeaseTouch(EmuWindow& window_, std::string device_path_)
++    : window{window_}, device_path{std::move(device_path_)} {
++    // Digitizer orientation quirks: swap is applied before inversion.
++    swap_xy = EnvFlag("AZAHAR_DRM_LEASE_TOUCH_SWAP_XY");
++    invert_x = EnvFlag("AZAHAR_DRM_LEASE_TOUCH_INVERT_X");
++    invert_y = EnvFlag("AZAHAR_DRM_LEASE_TOUCH_INVERT_Y");
++    thread = std::jthread([this](std::stop_token token) { Run(token); });
++}
++
++DrmLeaseTouch::~DrmLeaseTouch() = default;
++
++int DrmLeaseTouch::OpenDevice() {
++    std::string path = device_path;
++    if (path.empty() || path[0] != '/') {
++        const auto found = FindDirectTouchDevice(path == "auto" ? "" : path);
++        if (!found) {
++            return -1;
++        }
++        path = *found;
++    }
++
++    const int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++    if (fd < 0) {
++        return -1;
++    }
++
++    if (ioctl(fd, EVIOCGRAB, 1) < 0) {
++        LOG_ERROR(Frontend, "drm-lease touch: EVIOCGRAB on {} failed: {}", path,
++                  std::strerror(errno));
++        close(fd);
++        return -1;
++    }
++
++    char name[64]{};
++    ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
++    LOG_INFO(Frontend, "drm-lease touch: grabbed {} ('{}')", path, name);
++    return fd;
++}
++
++void DrmLeaseTouch::Run(std::stop_token token) {
++    while (!token.stop_requested()) {
++        const int fd = OpenDevice();
++        if (fd < 0) {
++            // Device missing or not yet powered (e.g. across suspend); retry.
++            std::this_thread::sleep_for(std::chrono::seconds(2));
++            continue;
++        }
++        ReadLoop(token, fd);
++        ioctl(fd, EVIOCGRAB, 0);
++        close(fd);
++        window.TouchReleased();
++    }
++}
++
++void DrmLeaseTouch::ReadLoop(std::stop_token token, int fd) {
++    input_absinfo abs_x{};
++    input_absinfo abs_y{};
++    if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &abs_x) < 0 ||
++        ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &abs_y) < 0) {
++        LOG_ERROR(Frontend, "drm-lease touch: failed to read axis ranges");
++        return;
++    }
++    const float range_x = static_cast<float>(abs_x.maximum - abs_x.minimum);
++    const float range_y = static_cast<float>(abs_y.maximum - abs_y.minimum);
++    if (range_x <= 0.0f || range_y <= 0.0f) {
++        LOG_ERROR(Frontend, "drm-lease touch: degenerate axis ranges");
++        return;
++    }
++
++    // Multitouch protocol B, slot 0 only: the 3DS touchscreen is single-touch.
++    int slot = 0;
++    int raw_x = abs_x.value;
++    int raw_y = abs_y.value;
++    int tracking_id = -1;
++    bool touching = false;
++
++    while (!token.stop_requested()) {
++        pollfd pfd{.fd = fd, .events = POLLIN, .revents = 0};
++        const int ret = poll(&pfd, 1, 500);
++        if (ret < 0 && errno != EINTR) {
++            return;
++        }
++        if (ret <= 0 || !(pfd.revents & POLLIN)) {
++            if (pfd.revents & (POLLERR | POLLHUP)) {
++                return;
++            }
++            continue;
++        }
++
++        input_event events[64];
++        const ssize_t bytes = read(fd, events, sizeof(events));
++        if (bytes < 0) {
++            if (errno == EAGAIN || errno == EINTR) {
++                continue;
++            }
++            LOG_WARNING(Frontend, "drm-lease touch: read failed: {}", std::strerror(errno));
++            return;
++        }
++
++        const std::size_t count = static_cast<std::size_t>(bytes) / sizeof(input_event);
++        for (std::size_t i = 0; i < count; i++) {
++            const input_event& ev = events[i];
++            switch (ev.type) {
++            case EV_ABS:
++                switch (ev.code) {
++                case ABS_MT_SLOT:
++                    slot = ev.value;
++                    break;
++                case ABS_MT_TRACKING_ID:
++                    if (slot == 0) {
++                        tracking_id = ev.value;
++                    }
++                    break;
++                case ABS_MT_POSITION_X:
++                    if (slot == 0) {
++                        raw_x = ev.value;
++                    }
++                    break;
++                case ABS_MT_POSITION_Y:
++                    if (slot == 0) {
++                        raw_y = ev.value;
++                    }
++                    break;
++                }
++                break;
++            case EV_SYN: {
++                if (ev.code != SYN_REPORT) {
++                    break;
++                }
++                const bool now_touching = tracking_id >= 0;
++                const auto& layout = window.GetFramebufferLayout();
++                float nx = static_cast<float>(raw_x - abs_x.minimum) / range_x;
++                float ny = static_cast<float>(raw_y - abs_y.minimum) / range_y;
++                if (swap_xy) {
++                    std::swap(nx, ny);
++                }
++                if (invert_x) {
++                    nx = 1.0f - nx;
++                }
++                if (invert_y) {
++                    ny = 1.0f - ny;
++                }
++                const auto fb_x = static_cast<unsigned>(nx * static_cast<float>(layout.width));
++                const auto fb_y = static_cast<unsigned>(ny * static_cast<float>(layout.height));
++
++                if (now_touching && !touching) {
++                    touching = window.TouchPressed(fb_x, fb_y);
++                } else if (now_touching && touching) {
++                    window.TouchMoved(fb_x, fb_y);
++                } else if (!now_touching && touching) {
++                    window.TouchReleased();
++                    touching = false;
++                }
++                break;
++            }
++            }
++        }
++    }
++}
++
++} // namespace Frontend
+diff --git a/src/citra_qt/drm_lease/drm_lease_touch.h b/src/citra_qt/drm_lease/drm_lease_touch.h
+new file mode 100644
+index 000000000..1be034dcb
+--- /dev/null
++++ b/src/citra_qt/drm_lease/drm_lease_touch.h
+@@ -0,0 +1,43 @@
++// Copyright 2026 Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++#pragma once
++
++#include <atomic>
++#include <string>
++#include <thread>
++
++namespace Frontend {
++
++class EmuWindow;
++
++/// Reads a touchscreen evdev device directly and feeds it to an EmuWindow as
++/// framebuffer-space touch input. Used for screens driven through a DRM lease,
++/// where no windowing system delivers input for the panel. The device is
++/// grabbed (EVIOCGRAB) so the compositor stops seeing its events.
++class DrmLeaseTouch {
++public:
++    /// device_path: an evdev node path, an evdev device name, or "auto" to
++    /// pick the only direct-touch device (preferring one named like the
++    /// bottom screen when several exist).
++    DrmLeaseTouch(EmuWindow& window, std::string device_path);
++    ~DrmLeaseTouch();
++
++    DrmLeaseTouch(const DrmLeaseTouch&) = delete;
++    DrmLeaseTouch& operator=(const DrmLeaseTouch&) = delete;
++
++private:
++    void Run(std::stop_token token);
++    int OpenDevice();
++    void ReadLoop(std::stop_token token, int fd);
++
++    EmuWindow& window;
++    std::string device_path;
++    bool swap_xy = false;
++    bool invert_x = false;
++    bool invert_y = false;
++    std::jthread thread;
++};
++
++} // namespace Frontend
+diff --git a/src/citra_qt/drm_lease/drm_lease_window.cpp b/src/citra_qt/drm_lease/drm_lease_window.cpp
+new file mode 100644
+index 000000000..777d281f5
+--- /dev/null
++++ b/src/citra_qt/drm_lease/drm_lease_window.cpp
+@@ -0,0 +1,150 @@
++// Copyright 2026 Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++#include <cstring>
++#include <xf86drm.h>
++#include <xf86drmMode.h>
++
++#include "citra_qt/drm_lease/drm_lease_client.h"
++#include "citra_qt/drm_lease/drm_lease_touch.h"
++#include "citra_qt/drm_lease/drm_lease_window.h"
++#include "common/logging/log.h"
++#include "core/frontend/framebuffer_layout.h"
++
++namespace Frontend {
++
++namespace {
++
++// The preferred (or first) mode of the leased connector; VK_KHR_display picks
++// its mode independently, this only sizes the framebuffer layout.
++bool ReadConnectorMode(int lease_fd, u32 connector_id, u32& width, u32& height) {
++    drmModeConnector* connector = drmModeGetConnector(lease_fd, connector_id);
++    if (!connector || connector->count_modes < 1) {
++        if (connector) {
++            drmModeFreeConnector(connector);
++        }
++        return false;
++    }
++
++    drmModeModeInfo mode = connector->modes[0];
++    for (int i = 0; i < connector->count_modes; i++) {
++        if (connector->modes[i].type & DRM_MODE_TYPE_PREFERRED) {
++            mode = connector->modes[i];
++            break;
++        }
++    }
++
++    width = mode.hdisplay;
++    height = mode.vdisplay;
++    drmModeFreeConnector(connector);
++    return true;
++}
++
++// Content rotation from the connector's "panel orientation" property, or -1
++// when absent. Left/Right Side Up map per the compositor convention.
++int ReadPanelOrientation(int lease_fd, u32 connector_id) {
++    drmModeObjectProperties* props =
++        drmModeObjectGetProperties(lease_fd, connector_id, DRM_MODE_OBJECT_CONNECTOR);
++    if (!props) {
++        return -1;
++    }
++
++    int rotation = -1;
++    for (u32 i = 0; i < props->count_props && rotation < 0; i++) {
++        drmModePropertyRes* prop = drmModeGetProperty(lease_fd, props->props[i]);
++        if (!prop) {
++            continue;
++        }
++        if (std::strcmp(prop->name, "panel orientation") == 0) {
++            for (int j = 0; j < prop->count_enums; j++) {
++                if (prop->enums[j].value != props->prop_values[i]) {
++                    continue;
++                }
++                const char* name = prop->enums[j].name;
++                if (std::strcmp(name, "Normal") == 0) {
++                    rotation = 0;
++                } else if (std::strcmp(name, "Upside Down") == 0) {
++                    rotation = 180;
++                } else if (std::strcmp(name, "Left Side Up") == 0) {
++                    rotation = 90;
++                } else if (std::strcmp(name, "Right Side Up") == 0) {
++                    rotation = 270;
++                }
++                break;
++            }
++        }
++        drmModeFreeProperty(prop);
++    }
++    drmModeFreeObjectProperties(props);
++    return rotation;
++}
++
++} // namespace
++
++DrmLeaseWindow::DrmLeaseWindow() : EmuWindow(true) {}
++
++void DrmLeaseWindow::PollEvents() {
++    if (client) {
++        client->PumpEvents();
++    }
++}
++
++DrmLeaseWindow::~DrmLeaseWindow() = default;
++
++bool DrmLeaseWindow::Initialize(const std::string& connector_name, int rotation,
++                                const std::string& touch_device, bool internal_only) {
++    client = std::make_unique<DrmLeaseClient>();
++    if (!client->Acquire(connector_name, internal_only)) {
++        client.reset();
++        return false;
++    }
++
++    if (!ReadConnectorMode(client->GetLeaseFd(), client->GetConnectorId(), mode_width,
++                           mode_height)) {
++        LOG_ERROR(Frontend, "drm-lease: failed to read a mode from the leased connector");
++        client.reset();
++        return false;
++    }
++
++    if (rotation < 0) {
++        rotation = ReadPanelOrientation(client->GetLeaseFd(), client->GetConnectorId());
++        if (rotation < 0) {
++            rotation = 0;
++            LOG_INFO(Frontend,
++                     "drm-lease: connector reports no panel orientation, assuming unrotated; "
++                     "set AZAHAR_DRM_LEASE_ROTATION if the output is sideways");
++        } else {
++            LOG_INFO(Frontend, "drm-lease: panel orientation property gives rotation {}", rotation);
++        }
++    }
++    rotate90 = rotation == 90 || rotation == 270;
++    flip180 = rotation == 180 || rotation == 270;
++
++    window_info.type = WindowSystemType::Drm;
++    window_info.drm_lease_fd = client->GetLeaseFd();
++    window_info.drm_connector_id = client->GetConnectorId();
++    window_info.drm_mode_width = mode_width;
++    window_info.drm_mode_height = mode_height;
++
++    UpdateCurrentFramebufferLayout(mode_width, mode_height);
++
++    if (!touch_device.empty()) {
++        touch = std::make_unique<DrmLeaseTouch>(*this, touch_device);
++    }
++
++    LOG_INFO(Frontend, "drm-lease: secondary output ready, {}x{} rotate90={} flip180={}",
++             mode_width, mode_height, rotate90, flip180);
++    return true;
++}
++
++void DrmLeaseWindow::UpdateCurrentFramebufferLayout(unsigned width, unsigned height,
++                                                    bool is_portrait_mode) {
++    // Bottom-screen-only layout in the panel's fixed mode.
++    Layout::FramebufferLayout layout =
++        Layout::SeparateWindowsLayout(mode_width, mode_height, true, rotate90);
++    layout.is_flipped = flip180;
++    NotifyFramebufferLayoutChanged(layout);
++}
++
++} // namespace Frontend
+diff --git a/src/citra_qt/drm_lease/drm_lease_window.h b/src/citra_qt/drm_lease/drm_lease_window.h
+new file mode 100644
+index 000000000..953e469b5
+--- /dev/null
++++ b/src/citra_qt/drm_lease/drm_lease_window.h
+@@ -0,0 +1,48 @@
++// Copyright 2026 Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++#pragma once
++
++#include <memory>
++#include <string>
++#include "core/frontend/emu_window.h"
++
++namespace Frontend {
++
++class DrmLeaseClient;
++class DrmLeaseTouch;
++
++/// Secondary EmuWindow backed by a DRM lease instead of a windowing system.
++/// The Vulkan renderer presents to it through VK_KHR_display; touch for the
++/// panel is read directly from evdev.
++class DrmLeaseWindow final : public EmuWindow {
++public:
++    DrmLeaseWindow();
++    ~DrmLeaseWindow() override;
++
++    /// Leases a connector and derives the layout from the panel's mode.
++    /// connector_name may be empty to accept the first eligible offer;
++    /// internal_only restricts auto-selection to internal panel types.
++    /// rotation is the content rotation in degrees (0/90/180/270), or -1 to
++    /// pick automatically from the panel orientation.
++    bool Initialize(const std::string& connector_name, int rotation,
++                    const std::string& touch_device, bool internal_only);
++
++    void PollEvents() override;
++
++    // The panel's mode and rotation are fixed; ignore settings-driven updates
++    // so a global layout apply cannot clobber the lease output.
++    void UpdateCurrentFramebufferLayout(unsigned width, unsigned height,
++                                        bool is_portrait_mode = {}) override;
++
++private:
++    std::unique_ptr<DrmLeaseClient> client;
++    std::unique_ptr<DrmLeaseTouch> touch;
++    u32 mode_width = 0;
++    u32 mode_height = 0;
++    bool rotate90 = false;
++    bool flip180 = false;
++};
++
++} // namespace Frontend
+diff --git a/src/core/frontend/emu_window.cpp b/src/core/frontend/emu_window.cpp
+index c36e2a5ea..e4847b16a 100644
+--- a/src/core/frontend/emu_window.cpp
++++ b/src/core/frontend/emu_window.cpp
+@@ -159,6 +159,11 @@ bool EmuWindow::TouchPressed(unsigned framebuffer_x, unsigned framebuffer_y) {
+         touch_state->touch_x = 1.f - touch_state->touch_x;
+     }
+ 
++    if (framebuffer_layout.is_flipped) {
++        touch_state->touch_x = 1.f - touch_state->touch_x;
++        touch_state->touch_y = 1.f - touch_state->touch_y;
++    }
++
+     if (!touch_state->touch_pressed) {
+         touch_state->press_count++;
+     }
+@@ -178,8 +183,11 @@ void EmuWindow::TouchReleased() {
+ }
+ 
+ void EmuWindow::TouchMoved(unsigned framebuffer_x, unsigned framebuffer_y) {
+-    if (!touch_state->touch_pressed)
+-        return;
++    {
++        std::scoped_lock guard{touch_state->mutex};
++        if (!touch_state->touch_pressed)
++            return;
++    }
+ 
+     if (!framebuffer_layout.IsWithinTouchscreen(framebuffer_x, framebuffer_y))
+         std::tie(framebuffer_x, framebuffer_y) = ClipToTouchScreen(framebuffer_x, framebuffer_y);
+diff --git a/src/core/frontend/emu_window.h b/src/core/frontend/emu_window.h
+index 5b8d09e7f..bfd3f13ca 100644
+--- a/src/core/frontend/emu_window.h
++++ b/src/core/frontend/emu_window.h
+@@ -29,6 +29,7 @@ enum class WindowSystemType : u8 {
+     X11,
+     Wayland,
+     LibRetro,
++    Drm,
+ };
+ 
+ struct Frame;
+@@ -164,6 +165,14 @@ public:
+ 
+         // Scale of the render surface. For hidpi systems, this will be >1.
+         float render_surface_scale = 1.0f;
++
++        // For WindowSystemType::Drm: the DRM lease fd, the leased connector
++        // to drive, and its chosen mode. The fd is owned by the frontend and
++        // must stay valid for the lifetime of the window.
++        int drm_lease_fd = -1;
++        u32 drm_connector_id = 0;
++        u32 drm_mode_width = 0;
++        u32 drm_mode_height = 0;
+     };
+ 
+     /// Polls window events
+@@ -252,8 +261,8 @@ public:
+      * Convenience method to update the current frame layout
+      * Read from the current settings to determine which layout to use.
+      */
+-    void UpdateCurrentFramebufferLayout(unsigned width, unsigned height,
+-                                        bool is_portrait_mode = {});
++    virtual void UpdateCurrentFramebufferLayout(unsigned width, unsigned height,
++                                                bool is_portrait_mode = {});
+ 
+     std::unique_ptr<TextureMailbox> mailbox = nullptr;
+     bool isSecondary() const {
+diff --git a/src/core/frontend/framebuffer_layout.h b/src/core/frontend/framebuffer_layout.h
+index 9064bd466..a325ca0a2 100644
+--- a/src/core/frontend/framebuffer_layout.h
++++ b/src/core/frontend/framebuffer_layout.h
+@@ -47,6 +47,10 @@ struct FramebufferLayout {
+     bool additional_screen_is_bottom = false;
+     Common::Rectangle<u32> additional_screen;
+     CardboardSettings cardboard;
++    // Rotate the rendered output another 180 degrees, for direct-driven
++    // panels mounted opposite to the layout's rotation direction. Kept out
++    // of the positionally initialized members above.
++    bool is_flipped = false;
+ 
+     /**
+      * Returns the ratio of pixel size of the top screen, compared to the native size of the 3DS
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+index 3afba3e14..6b46a5776 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -339,8 +339,10 @@ static bool IsLowRefreshRate() {
+ RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
+                                Frontend::EmuWindow& window, Frontend::EmuWindow* secondary_window)
+     : RendererBase{system, window, secondary_window}, memory{system.Memory()}, pica{pica_},
+-      instance{window, Settings::values.physical_device.GetValue()}, scheduler{instance},
+-      renderpass_cache{instance, scheduler},
++      instance{window, Settings::values.physical_device.GetValue(),
++               secondary_window &&
++                   secondary_window->GetWindowInfo().type == Frontend::WindowSystemType::Drm},
++      scheduler{instance}, renderpass_cache{instance, scheduler},
+       main_present_window{window, instance, scheduler, IsLowRefreshRate()},
+       vertex_buffer{instance, scheduler, vk::BufferUsageFlagBits::eVertexBuffer,
+                     VERTEX_BUFFER_SIZE},
+@@ -1505,8 +1507,11 @@ void RendererVulkan::DrawTopScreen(const Layout::FramebufferLayout& layout,
+     const float top_screen_width = static_cast<float>(top_screen.GetWidth());
+     const float top_screen_height = static_cast<float>(top_screen.GetHeight());
+ 
+-    const auto orientation = layout.is_rotated ? Layout::DisplayOrientation::Landscape
+-                                               : Layout::DisplayOrientation::Portrait;
++    const auto orientation = layout.is_rotated
++                                 ? (layout.is_flipped ? Layout::DisplayOrientation::LandscapeFlipped
++                                                      : Layout::DisplayOrientation::Landscape)
++                                 : (layout.is_flipped ? Layout::DisplayOrientation::PortraitFlipped
++                                                      : Layout::DisplayOrientation::Portrait);
+     draw_info.layer = 0;
+     switch (layout.render_3d_mode) {
+     case Settings::StereoRenderOption::Off: {
+@@ -1562,8 +1567,11 @@ void RendererVulkan::DrawBottomScreen(const Layout::FramebufferLayout& layout,
+     const float bottom_screen_width = static_cast<float>(bottom_screen.GetWidth());
+     const float bottom_screen_height = static_cast<float>(bottom_screen.GetHeight());
+ 
+-    const auto orientation = layout.is_rotated ? Layout::DisplayOrientation::Landscape
+-                                               : Layout::DisplayOrientation::Portrait;
++    const auto orientation = layout.is_rotated
++                                 ? (layout.is_flipped ? Layout::DisplayOrientation::LandscapeFlipped
++                                                      : Layout::DisplayOrientation::Landscape)
++                                 : (layout.is_flipped ? Layout::DisplayOrientation::PortraitFlipped
++                                                      : Layout::DisplayOrientation::Portrait);
+ 
+     draw_info.layer = 0;
+     switch (layout.render_3d_mode) {
+diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
+index 00347a428..12f8b71c2 100644
+--- a/src/video_core/renderer_vulkan/vk_instance.cpp
++++ b/src/video_core/renderer_vulkan/vk_instance.cpp
+@@ -146,11 +146,11 @@ Instance::Instance(bool enable_validation, bool dump_command_buffers)
+                               dump_command_buffers)},
+       physical_devices{instance->enumeratePhysicalDevices()} {}
+ 
+-Instance::Instance(Frontend::EmuWindow& window, u32 physical_device_index)
++Instance::Instance(Frontend::EmuWindow& window, u32 physical_device_index, bool enable_drm_display)
+     : library{OpenLibrary(&window)},
+-      instance{CreateInstance(*library, window.GetWindowInfo().type,
+-                              Settings::values.renderer_debug.GetValue(),
+-                              Settings::values.dump_command_buffers.GetValue())},
++      instance{CreateInstance(
++          *library, window.GetWindowInfo().type, Settings::values.renderer_debug.GetValue(),
++          Settings::values.dump_command_buffers.GetValue(), enable_drm_display)},
+       debug_callback{CreateDebugCallback(*instance, debug_utils_supported)},
+       physical_devices{instance->enumeratePhysicalDevices()} {
+     const std::size_t num_physical_devices = static_cast<u16>(physical_devices.size());
+diff --git a/src/video_core/renderer_vulkan/vk_instance.h b/src/video_core/renderer_vulkan/vk_instance.h
+index 7b0704a7c..ffd2bd01c 100644
+--- a/src/video_core/renderer_vulkan/vk_instance.h
++++ b/src/video_core/renderer_vulkan/vk_instance.h
+@@ -42,7 +42,8 @@ class Instance {
+ public:
+     struct NoInit {};
+     explicit Instance(bool validation = false, bool dump_command_buffers = false);
+-    explicit Instance(Frontend::EmuWindow& window, u32 physical_device_index);
++    explicit Instance(Frontend::EmuWindow& window, u32 physical_device_index,
++                      bool enable_drm_display = false);
+     explicit Instance(NoInit) {} // For LibRetro inheritance - does minimal setup
+     virtual ~Instance();
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_platform.cpp b/src/video_core/renderer_vulkan/vk_platform.cpp
+index 352aba458..e77f94155 100644
+--- a/src/video_core/renderer_vulkan/vk_platform.cpp
++++ b/src/video_core/renderer_vulkan/vk_platform.cpp
+@@ -14,7 +14,9 @@
+ #define VK_USE_PLATFORM_XLIB_KHR
+ #endif
+ 
++#include <algorithm>
+ #include <memory>
++#include <optional>
+ #include <vector>
+ #include <boost/container/static_vector.hpp>
+ #include <fmt/format.h>
+@@ -125,11 +127,134 @@ std::shared_ptr<Common::DynamicLibrary> OpenLibrary(
+     return library;
+ }
+ 
++// Creates a VK_KHR_display surface on a leased DRM connector. The lease fd
++// comes from the frontend (drm-lease-v1); the display is acquired through
++// VK_EXT_acquire_drm_display and driven directly, bypassing the window system.
++static vk::SurfaceKHR CreateDrmDisplaySurface(vk::Instance instance,
++                                              const Frontend::EmuWindow::WindowSystemInfo& info) {
++    if (info.drm_lease_fd < 0) {
++        LOG_CRITICAL(Render_Vulkan, "Drm window has no lease fd");
++        return {};
++    }
++    if (!VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDrmDisplayEXT ||
++        !VULKAN_HPP_DEFAULT_DISPATCHER.vkAcquireDrmDisplayEXT) {
++        LOG_CRITICAL(Render_Vulkan, "VK_EXT_acquire_drm_display is not supported by this driver");
++        return {};
++    }
++
++    try {
++        const auto physical_devices = instance.enumeratePhysicalDevices();
++        const u32 device_index = std::min(Settings::values.physical_device.GetValue(),
++                                          static_cast<u32>(physical_devices.size() - 1));
++        const vk::PhysicalDevice physical_device = physical_devices[device_index];
++
++        const vk::DisplayKHR display =
++            physical_device.getDrmDisplayEXT(info.drm_lease_fd, info.drm_connector_id);
++        physical_device.acquireDrmDisplayEXT(info.drm_lease_fd, display);
++
++        // The frontend sized its framebuffer from the DRM preferred mode;
++        // Vulkan does not order this list, so match it explicitly.
++        const auto modes = physical_device.getDisplayModePropertiesKHR(display);
++        if (modes.empty()) {
++            LOG_CRITICAL(Render_Vulkan, "Leased display has no modes");
++            return {};
++        }
++        const auto mode_it =
++            std::find_if(modes.begin(), modes.end(), [&](const vk::DisplayModePropertiesKHR& m) {
++                return m.parameters.visibleRegion.width == info.drm_mode_width &&
++                       m.parameters.visibleRegion.height == info.drm_mode_height;
++            });
++        if (mode_it == modes.end()) {
++            LOG_CRITICAL(Render_Vulkan, "Leased display has no {}x{} mode", info.drm_mode_width,
++                         info.drm_mode_height);
++            return {};
++        }
++        const vk::DisplayModePropertiesKHR mode = *mode_it;
++
++        const auto displays = physical_device.getDisplayPropertiesKHR();
++        const auto display_it =
++            std::find_if(displays.begin(), displays.end(),
++                         [&](const vk::DisplayPropertiesKHR& d) { return d.display == display; });
++        if (display_it == displays.end() ||
++            !(display_it->supportedTransforms & vk::SurfaceTransformFlagBitsKHR::eIdentity)) {
++            LOG_CRITICAL(Render_Vulkan, "Leased display does not support the identity transform");
++            return {};
++        }
++
++        const auto planes = physical_device.getDisplayPlanePropertiesKHR();
++        std::optional<u32> plane_index;
++        for (u32 i = 0; i < planes.size(); i++) {
++            if (planes[i].currentDisplay && planes[i].currentDisplay != display) {
++                continue;
++            }
++            const auto supported = physical_device.getDisplayPlaneSupportedDisplaysKHR(i);
++            if (std::find(supported.begin(), supported.end(), display) != supported.end()) {
++                plane_index = i;
++                break;
++            }
++        }
++        if (!plane_index) {
++            LOG_CRITICAL(Render_Vulkan, "No display plane supports the leased display");
++            return {};
++        }
++
++        const auto plane_caps =
++            physical_device.getDisplayPlaneCapabilitiesKHR(mode.displayMode, *plane_index);
++        vk::DisplayPlaneAlphaFlagBitsKHR alpha_mode{};
++        bool alpha_found = false;
++        for (const auto candidate :
++             {vk::DisplayPlaneAlphaFlagBitsKHR::eOpaque, vk::DisplayPlaneAlphaFlagBitsKHR::eGlobal,
++              vk::DisplayPlaneAlphaFlagBitsKHR::ePerPixel,
++              vk::DisplayPlaneAlphaFlagBitsKHR::ePerPixelPremultiplied}) {
++            if (plane_caps.supportedAlpha & candidate) {
++                alpha_mode = candidate;
++                alpha_found = true;
++                break;
++            }
++        }
++        if (!alpha_found) {
++            LOG_CRITICAL(Render_Vulkan, "Leased display plane advertises no alpha mode");
++            return {};
++        }
++
++        const vk::DisplaySurfaceCreateInfoKHR display_ci = {
++            .displayMode = mode.displayMode,
++            .planeIndex = *plane_index,
++            .planeStackIndex = planes[*plane_index].currentStackIndex,
++            .transform = vk::SurfaceTransformFlagBitsKHR::eIdentity,
++            .globalAlpha = 1.0f,
++            .alphaMode = alpha_mode,
++            .imageExtent = mode.parameters.visibleRegion,
++        };
++
++        vk::SurfaceKHR surface{};
++        const vk::Result res =
++            instance.createDisplayPlaneSurfaceKHR(&display_ci, nullptr, &surface);
++        if (res != vk::Result::eSuccess) {
++            LOG_CRITICAL(Render_Vulkan, "vkCreateDisplayPlaneSurfaceKHR failed: {}",
++                         vk::to_string(res));
++            return {};
++        }
++
++        LOG_INFO(Render_Vulkan, "Created DRM display surface: connector {} mode {}x{} plane {}",
++                 info.drm_connector_id, mode.parameters.visibleRegion.width,
++                 mode.parameters.visibleRegion.height, *plane_index);
++        return surface;
++    } catch (const vk::Error& err) {
++        LOG_CRITICAL(Render_Vulkan, "DRM display surface creation raised: {}", err.what());
++        return {};
++    }
++}
++
+ vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::EmuWindow& emu_window) {
+     const auto& window_info = emu_window.GetWindowInfo();
+     vk::SurfaceKHR surface{};
+     vk::Result res;
+ 
++    if (window_info.type == Frontend::WindowSystemType::Drm) {
++        return CreateDrmDisplaySurface(instance, window_info);
++    }
++
+ #if defined(VK_USE_PLATFORM_WIN32_KHR)
+     if (window_info.type == Frontend::WindowSystemType::Windows) {
+         const vk::Win32SurfaceCreateInfoKHR win32_ci = {
+@@ -206,7 +331,8 @@ vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::EmuWindow& e
+ }
+ 
+ std::vector<const char*> GetInstanceExtensions(Frontend::WindowSystemType window_type,
+-                                               bool enable_debug_utils) {
++                                               bool enable_debug_utils,
++                                               bool enable_drm_display = false) {
+     const auto properties = vk::enumerateInstanceExtensionProperties();
+     if (properties.empty()) {
+         LOG_ERROR(Render_Vulkan, "Failed to query extension properties");
+@@ -255,6 +381,13 @@ std::vector<const char*> GetInstanceExtensions(Frontend::WindowSystemType window
+         extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+     }
+ 
++    // Direct-to-display presentation on a leased DRM connector.
++    if (enable_drm_display) {
++        extensions.push_back(VK_KHR_DISPLAY_EXTENSION_NAME);
++        extensions.push_back(VK_EXT_DIRECT_MODE_DISPLAY_EXTENSION_NAME);
++        extensions.push_back(VK_EXT_ACQUIRE_DRM_DISPLAY_EXTENSION_NAME);
++    }
++
+     if (enable_debug_utils) {
+         extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+         extensions.push_back(VK_EXT_DEBUG_REPORT_EXTENSION_NAME);
+@@ -287,7 +420,7 @@ vk::InstanceCreateFlags GetInstanceFlags() {
+ 
+ vk::UniqueInstance CreateInstance(const Common::DynamicLibrary& library,
+                                   Frontend::WindowSystemType window_type, bool enable_validation,
+-                                  bool dump_command_buffers) {
++                                  bool dump_command_buffers, bool enable_drm_display) {
+     if (!library.IsLoaded()) {
+         throw std::runtime_error("Failed to load Vulkan driver library");
+     }
+@@ -309,7 +442,8 @@ vk::UniqueInstance CreateInstance(const Common::DynamicLibrary& library,
+             VK_VERSION_MAJOR(available_version), VK_VERSION_MINOR(available_version)));
+     }
+ 
+-    const auto extensions = GetInstanceExtensions(window_type, enable_validation);
++    const auto extensions =
++        GetInstanceExtensions(window_type, enable_validation, enable_drm_display);
+ 
+     const vk::ApplicationInfo application_info = {
+         .pApplicationName = "Citra",
+diff --git a/src/video_core/renderer_vulkan/vk_platform.h b/src/video_core/renderer_vulkan/vk_platform.h
+index 7f8afe2a7..27582cfd4 100644
+--- a/src/video_core/renderer_vulkan/vk_platform.h
++++ b/src/video_core/renderer_vulkan/vk_platform.h
+@@ -31,7 +31,7 @@ vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::EmuWindow& e
+ 
+ vk::UniqueInstance CreateInstance(const Common::DynamicLibrary& library,
+                                   Frontend::WindowSystemType window_type, bool enable_validation,
+-                                  bool dump_command_buffers);
++                                  bool dump_command_buffers, bool enable_drm_display = false);
+ 
+ DebugCallback CreateDebugCallback(vk::Instance instance, bool& debug_utils_supported);
+ 
+-- 
+2.56.0
+
