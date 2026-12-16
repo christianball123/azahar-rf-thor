@@ -1,9 +1,9 @@
 name: Build arm64 AppImage
-# Looks for a new Azahar RF release (or new FeralAI patches) every 6 hours. A version that fails
+# Looks for a new Azahar RF release (or new FeralAI patches) every hour. A version that fails
 # gets an issue, and is not tried again unless the patches change or the run is forced.
 on:
   schedule:
-    - cron: '23 */6 * * *'
+    - cron: '23 * * * *'
   push:
     branches: [main]
     paths: ['patches/**']
@@ -160,12 +160,39 @@ jobs:
           find home -path '*bundled_mods*' -type f > got; n=$(wc -l < got)
           echo "still running after 25 s: $alive; mod files unpacked: $n"
           [ "$alive" = yes ] && [ "$n" = "$MODS" ]
+      # As on the device: this build is opened while a different one is the newest release (here
+      # the one before it), and must put that in its place and start it with the same arguments
+      - name: Open it with an update waiting
+        timeout-minutes: 8
+        run: |
+          set -eu
+          sudo apt-get install -y -q fuse3 > /dev/null
+          mkdir -p u/www u/home/Applications; cd u
+          if ! gh release download -p 'Azahar-RF.AppImage*' -D www; then echo "no release yet"; exit 0; fi
+          cp ../dist/Azahar-RF.AppImage home/Applications/
+          if cmp -s www/Azahar-RF.AppImage home/Applications/Azahar-RF.AppImage; then echo "same build"; exit 0; fi
+          python3 -m http.server 8125 -d www > /dev/null 2>&1 &
+          Xvfb :8 -screen 0 1280x800x24 > /dev/null 2>&1 & sleep 3
+          export DISPLAY=:8 HOME=$PWD/home XDG_DATA_HOME=$PWD/home/data XDG_CONFIG_HOME=$PWD/home/config QT_QPA_PLATFORM=xcb
+          export AZAHAR_RF_URL=http://localhost:8125
+          mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+          setsid ./home/Applications/Azahar-RF.AppImage > run.log 2>&1 < /dev/null & pid=$!
+          sleep 60
+          alive=no; kill -0 $pid && alive=yes
+          kill -9 -- -$pid 2> /dev/null || true; pkill -9 -f azahar || true
+          tail -40 run.log; ls -la home/Applications
+          echo "still running: $alive"
+          grep -q 'Self-update: updated' run.log
+          cmp www/Azahar-RF.AppImage home/Applications/Azahar-RF.AppImage
+          cmp ../dist/Azahar-RF.AppImage home/Applications/Azahar-RF.previous
+          [ "$alive" = yes ]
+          [ "$(find home -path '*bundled_mods*' -type f | wc -l)" -gt 0 ]
       - name: Publish release
         run: |
           set -euo pipefail
           cd dist; sha256sum Azahar-RF.AppImage > Azahar-RF.AppImage.sha256
           name=mods-$(date -u +%Y%m%d)-$GITHUB_RUN_NUMBER
-          notes=$(printf 'Azahar RF [%s](https://github.com/%s/releases/tag/%s) for Linux arm64, with the Mods menu.\nRight-click a game > Mods...\n\nUpstream: %s\nKey: %s' "$TAG" "$UPSTREAM_REPO" "$TAG" "$SHA" "$KEY")
+          notes=$(printf 'Azahar RF [%s](https://github.com/%s/releases/tag/%s) for Linux arm64, with the Mods menu.\nRight-click a game > Mods... It updates itself when opened.\n\nUpstream: %s\nKey: %s' "$TAG" "$UPSTREAM_REPO" "$TAG" "$SHA" "$KEY")
           gh release create "$name" Azahar-RF.AppImage Azahar-RF.AppImage.sha256 --target "$GITHUB_SHA" \
             --title "Azahar RF $TAG with Mods menu" --notes "$notes" --latest
   report:

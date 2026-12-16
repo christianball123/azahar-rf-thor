@@ -1,0 +1,457 @@
+From 289edc32f44017f00e7e6fce9b14361bf7aa5a46 Mon Sep 17 00:00:00 2001
+From: christianball123 <christianball123@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:21:29 -0500
+Subject: [PATCH] citra_qt: update the AppImage when it is opened
+
+---
+ src/citra_qt/CMakeLists.txt  |   2 +
+ src/citra_qt/citra_qt.cpp    |   4 +
+ src/citra_qt/self_update.cpp | 366 +++++++++++++++++++++++++++++++++++
+ src/citra_qt/self_update.h   |  20 ++
+ 4 files changed, 392 insertions(+)
+ create mode 100644 src/citra_qt/self_update.cpp
+ create mode 100644 src/citra_qt/self_update.h
+
+diff --git a/src/citra_qt/CMakeLists.txt b/src/citra_qt/CMakeLists.txt
+index f29491d0b..7c65dcbc1 100644
+--- a/src/citra_qt/CMakeLists.txt
++++ b/src/citra_qt/CMakeLists.txt
+@@ -130,6 +130,8 @@ add_library(citra_qt STATIC EXCLUDE_FROM_ALL
+     game_list.cpp
+     game_mods.cpp
+     game_mods.h
++    self_update.cpp
++    self_update.h
+     game_list.h
+     game_list_p.h
+     game_list_worker.cpp
+diff --git a/src/citra_qt/citra_qt.cpp b/src/citra_qt/citra_qt.cpp
+index 74cb62508..c47fd482d 100644
+--- a/src/citra_qt/citra_qt.cpp
++++ b/src/citra_qt/citra_qt.cpp
+@@ -75,6 +75,7 @@
+ #endif
+ #include "citra_qt/game_list.h"
+ #include "citra_qt/game_mods.h"
++#include "citra_qt/self_update.h"
+ #include "citra_qt/hotkeys.h"
+ #include "citra_qt/loading_screen.h"
+ #include "citra_qt/movie/movie_play_dialog.h"
+@@ -446,6 +447,7 @@ GMainWindow::GMainWindow(Core::System& system_)
+ #endif
+ 
+     GameMods::Install();
++    SelfUpdate::AddSwitch(ui->menu_Help);
+ 
+     play_time_manager = std::make_unique<PlayTime::PlayTimeManager>();
+ 
+@@ -4983,6 +4985,8 @@ int LaunchQtFrontend(int argc, char* argv[]) {
+     // generating shaders
+     setlocale(LC_ALL, "C");
+ 
++    SelfUpdate::Run();
++
+     auto& system{Core::System::GetInstance()};
+ 
+     // Register Qt image interface
+diff --git a/src/citra_qt/self_update.cpp b/src/citra_qt/self_update.cpp
+new file mode 100644
+index 000000000..0fb534e4f
+--- /dev/null
++++ b/src/citra_qt/self_update.cpp
+@@ -0,0 +1,366 @@
++// Copyright Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++#include "citra_qt/self_update.h"
++
++#if defined(__linux__) && !defined(ANDROID)
++
++#include <algorithm>
++#include <cstdio>
++#include <filesystem>
++#include <string>
++#include <system_error>
++#include <vector>
++#include <fcntl.h>
++#include <sys/file.h>
++#include <unistd.h>
++#include <QAction>
++#include <QApplication>
++#include <QCoreApplication>
++#include <QCryptographicHash>
++#include <QDir>
++#include <QEventLoop>
++#include <QFile>
++#include <QFileInfo>
++#include <QMenu>
++#include <QProcess>
++#include <QProcessEnvironment>
++#include <QProgressDialog>
++#include <QRegularExpression>
++#include <QStandardPaths>
++#include <QTimer>
++
++namespace SelfUpdate {
++
++namespace {
++
++void Say(const QString& text) {
++    std::fprintf(stderr, "Self-update: %s\n", text.toUtf8().constData());
++}
++
++QString BaseUrl() {
++    return qEnvironmentVariable(
++        "AZAHAR_RF_URL",
++        QStringLiteral(
++            "https://github.com/christianball123/azahar-rf-thor/releases/latest/download"));
++}
++
++/// The AppImage this runs from; empty if it does not run from one
++QString ImagePath() {
++    return QFileInfo{qEnvironmentVariable("APPIMAGE")}.canonicalFilePath();
++}
++
++// One switch for this and the timer that install.sh sets up, so that `azahar-rf-update off` and
++// `azahar-rf-update rollback` hold here too. Without the timer a file is the switch.
++QString TimerUnit() {
++    return QDir::homePath() + QStringLiteral("/.config/systemd/user/azahar-rf-update.timer");
++}
++
++QString TimerLink() {
++    return QDir::homePath() +
++           QStringLiteral("/.config/systemd/user/timers.target.wants/azahar-rf-update.timer");
++}
++
++QString OffFile() {
++    return QDir::homePath() + QStringLiteral("/.config/azahar-rf-update-off");
++}
++
++bool IsOn() {
++    if (QFile::exists(TimerUnit())) {
++        return QFileInfo{TimerLink()}.isSymLink() || QFile::exists(TimerLink());
++    }
++    return !QFile::exists(OffFile());
++}
++
++/// The environment as it was before the AppImage set its own up in it
++QProcessEnvironment OuterEnvironment() {
++    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
++    const QString dir = env.value(QStringLiteral("APPDIR"));
++    for (const QString& name :
++         {QStringLiteral("APPDIR"), QStringLiteral("APPIMAGE"), QStringLiteral("ARGV0"),
++          QStringLiteral("OWD"), QStringLiteral("SHARUN_DIR")}) {
++        env.remove(name);
++    }
++    if (dir.isEmpty()) {
++        return env;
++    }
++    for (const QString& name : env.keys()) {
++        const QString value = env.value(name);
++        if (!value.contains(dir)) {
++            continue;
++        }
++        QStringList kept;
++        if (!value.contains(QStringLiteral("://"))) {
++            for (const QString& part : value.split(QLatin1Char(':'))) {
++                if (!part.contains(dir)) {
++                    kept.append(part);
++                }
++            }
++        }
++        if (kept.join(QString{}).isEmpty()) {
++            env.remove(name);
++        } else {
++            env.insert(name, kept.join(QLatin1Char(':')));
++        }
++    }
++    return env;
++}
++
++QByteArray Sha256(const QString& path) {
++    QFile file{path};
++    QCryptographicHash hash{QCryptographicHash::Sha256};
++    if (!file.open(QIODevice::ReadOnly) || !hash.addData(&file)) {
++        return {};
++    }
++    return hash.result().toHex();
++}
++
++/// Held while the AppImage is replaced; install.sh's updater takes the same lock
++class Lock {
++public:
++    explicit Lock(const QString& path)
++        : fd{open(QFile::encodeName(path).constData(), O_CREAT | O_RDWR | O_CLOEXEC, 0644)} {
++        held = fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0;
++    }
++    ~Lock() {
++        if (fd >= 0) {
++            close(fd);
++        }
++    }
++    Lock(const Lock&) = delete;
++    Lock& operator=(const Lock&) = delete;
++
++    bool IsHeld() const {
++        return held;
++    }
++
++private:
++    int fd;
++    bool held = false;
++};
++
++/// Downloads to a file with a window that shows how far it is. False if that failed or was skipped
++bool Download(const QString& curl, const QString& url, const QString& path) {
++    QProgressDialog dialog{QCoreApplication::translate("SelfUpdate", "Updating Azahar RF..."),
++                           QCoreApplication::translate("SelfUpdate", "Skip"), 0, 100};
++    dialog.setWindowTitle(QCoreApplication::translate("SelfUpdate", "Azahar RF"));
++    dialog.setMinimumWidth(420);
++    dialog.setMinimumDuration(0);
++    dialog.setAutoClose(false);
++    dialog.setAutoReset(false);
++    dialog.setValue(0);
++    dialog.show();
++
++    QProcess process;
++    process.setProcessEnvironment(OuterEnvironment());
++    process.setStandardErrorFile(QProcess::nullDevice());
++    QEventLoop loop;
++    QByteArray headers;
++    QObject::connect(&process, &QProcess::finished, &loop, &QEventLoop::quit);
++    QObject::connect(&process, &QProcess::errorOccurred, &loop, &QEventLoop::quit);
++    QObject::connect(&dialog, &QProgressDialog::canceled, &loop, &QEventLoop::quit);
++    QTimer timer;
++    QObject::connect(&timer, &QTimer::timeout, &dialog, [&] {
++        headers += process.readAllStandardOutput();
++        // The last answer's: the ones before it only say where to look
++        static const QRegularExpression length{QStringLiteral("content-length:\\s*(\\d+)"),
++                                               QRegularExpression::CaseInsensitiveOption};
++        qint64 total = 0;
++        auto matches = length.globalMatch(QString::fromLatin1(headers));
++        while (matches.hasNext()) {
++            total = matches.next().captured(1).toLongLong();
++        }
++        if (total > 0) {
++            dialog.setValue(static_cast<int>(
++                std::min<qint64>(100, QFileInfo{path}.size() * 100 / total)));
++        }
++    });
++    timer.start(100);
++    // Given up when it stalls, rather than keeping the game waiting
++    process.start(curl, {QStringLiteral("-fsSL"), QStringLiteral("--connect-timeout"),
++                         QStringLiteral("5"), QStringLiteral("--speed-limit"),
++                         QStringLiteral("30000"), QStringLiteral("--speed-time"),
++                         QStringLiteral("12"), QStringLiteral("-D"), QStringLiteral("-"),
++                         QStringLiteral("-o"), path, url});
++    loop.exec();
++    timer.stop();
++    if (process.state() != QProcess::NotRunning) {
++        process.kill();
++        process.waitForFinished(2000);
++        Say(QStringLiteral("skipped"));
++        return false;
++    }
++    return process.error() != QProcess::FailedToStart &&
++           process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
++}
++
++/// Puts the new AppImage in the place of the old one, which is kept for `rollback`. At no time is
++/// there none. A copy that still runs keeps the old file open.
++bool Replace(const QString& part, const QString& image) {
++    namespace fs = std::filesystem;
++    const fs::path from = part.toStdString();
++    const fs::path to = image.toStdString();
++    const fs::path previous = fs::path{to}.replace_extension(".previous");
++    std::error_code error;
++    fs::permissions(from, fs::perms{0755}, error);
++    fs::remove(previous, error);
++    fs::create_hard_link(to, previous, error);
++    if (error) {
++        fs::copy_file(to, previous, fs::copy_options::overwrite_existing, error);
++    }
++    fs::rename(from, to, error);
++    return !error;
++}
++
++/// Starts the new AppImage in this process, so that whatever started this one (Steam) sees the
++/// same program go on. Returns only if it cannot be started.
++void Restart(const QString& image) {
++    QProcessEnvironment env = OuterEnvironment();
++    env.insert(QStringLiteral("AZAHAR_RF_UPDATED"), QStringLiteral("1"));
++    std::vector<std::string> variables;
++    for (const QString& variable : env.toStringList()) {
++        variables.push_back(QFile::encodeName(variable).toStdString());
++    }
++    std::vector<std::string> arguments{QFile::encodeName(image).toStdString()};
++    const QStringList given = QCoreApplication::arguments();
++    for (qsizetype i = 1; i < given.size(); i++) {
++        arguments.push_back(QFile::encodeName(given[i]).toStdString());
++    }
++    const auto pointers = [](std::vector<std::string>& strings) {
++        std::vector<char*> result;
++        for (std::string& string : strings) {
++            result.push_back(string.data());
++        }
++        result.push_back(nullptr);
++        return result;
++    };
++    std::vector<char*> argv = pointers(arguments);
++    std::vector<char*> envp = pointers(variables);
++    // What is open here closes as the new program starts, not before: this one is read from the
++    // old AppImage until then
++    const QDir fds{QStringLiteral("/proc/self/fd")};
++    for (const QString& name : fds.entryList(QDir::Files | QDir::System | QDir::NoDotAndDotDot)) {
++        const int fd = name.toInt();
++        if (fd > 2) {
++            fcntl(fd, F_SETFD, FD_CLOEXEC);
++        }
++    }
++    execve(argv[0], argv.data(), envp.data());
++    Say(QStringLiteral("the new version could not be started"));
++}
++
++} // namespace
++
++void Run() {
++    const QString image = ImagePath();
++    if (image.isEmpty() || qEnvironmentVariableIsSet("AZAHAR_RF_UPDATED") || !IsOn()) {
++        return;
++    }
++    for (const QString& argument : QCoreApplication::arguments()) {
++        if (argument == QStringLiteral("-h") || argument == QStringLiteral("--help") ||
++            argument == QStringLiteral("-v") || argument == QStringLiteral("--version")) {
++            return;
++        }
++    }
++    const QString curl = QStandardPaths::findExecutable(QStringLiteral("curl"));
++    const QString dir = QFileInfo{image}.path();
++    if (curl.isEmpty() || !QFileInfo{dir}.isWritable()) {
++        Say(QStringLiteral("not possible here"));
++        return;
++    }
++
++    QProcess check;
++    check.setProcessEnvironment(OuterEnvironment());
++    check.setStandardErrorFile(QProcess::nullDevice());
++    check.start(curl, {QStringLiteral("-fsSL"), QStringLiteral("--connect-timeout"),
++                       QStringLiteral("3"), QStringLiteral("--max-time"), QStringLiteral("5"),
++                       BaseUrl() + QStringLiteral("/Azahar-RF.AppImage.sha256")});
++    const QByteArray have = Sha256(image);
++    if (!check.waitForFinished(6000) || check.exitStatus() != QProcess::NormalExit ||
++        check.exitCode() != 0) {
++        Say(QStringLiteral("could not look for a new version"));
++        return;
++    }
++    const QByteArray want = check.readAllStandardOutput().left(64);
++    static const QRegularExpression sum{QStringLiteral("^[0-9a-f]{64}$")};
++    if (!sum.match(QString::fromLatin1(want)).hasMatch() || have.isEmpty()) {
++        Say(QStringLiteral("unexpected answer"));
++        return;
++    }
++    if (have == want) {
++        Say(QStringLiteral("this is the newest version"));
++        return;
++    }
++
++    {
++        const Lock lock{dir + QStringLiteral("/.azahar-rf-update.lock")};
++        if (!lock.IsHeld()) {
++            Say(QStringLiteral("an update is already running"));
++            return;
++        }
++        // It may have been replaced since this one was started
++        if (Sha256(image) != want) {
++            const QString part = dir + QStringLiteral("/.Azahar-RF.part");
++            // The window of the download is the only one yet: its closing must not end the program
++            const bool quits = QApplication::quitOnLastWindowClosed();
++            QApplication::setQuitOnLastWindowClosed(false);
++            const bool downloaded =
++                Download(curl, BaseUrl() + QStringLiteral("/Azahar-RF.AppImage"), part);
++            QApplication::setQuitOnLastWindowClosed(quits);
++            if (!downloaded || Sha256(part) != want) {
++                QFile::remove(part);
++                Say(QStringLiteral("not updated, going on with this version"));
++                return;
++            }
++            if (!Replace(part, image)) {
++                QFile::remove(part);
++                Say(QStringLiteral("the new version could not be put in place"));
++                return;
++            }
++        }
++    }
++    Say(QStringLiteral("updated, starting the new version"));
++    Restart(image);
++}
++
++void AddSwitch(QMenu* menu) {
++    if (ImagePath().isEmpty()) {
++        return;
++    }
++    QAction* action = menu->addAction(
++        QCoreApplication::translate("SelfUpdate", "Update Azahar RF When Opened"));
++    action->setCheckable(true);
++    action->setChecked(IsOn());
++    QObject::connect(action, &QAction::triggered, action, [action](bool on) {
++        if (QFile::exists(TimerUnit())) {
++            QProcess process;
++            process.setProcessEnvironment(OuterEnvironment());
++            process.start(QStringLiteral("systemctl"),
++                          {QStringLiteral("--user"),
++                           on ? QStringLiteral("enable") : QStringLiteral("disable"),
++                           QStringLiteral("--now"), QStringLiteral("azahar-rf-update.timer")});
++            process.waitForFinished(5000);
++        } else if (on) {
++            QFile::remove(OffFile());
++        } else {
++            QFile file{OffFile()};
++            [[maybe_unused]] const bool made = file.open(QIODevice::WriteOnly);
++        }
++        action->setChecked(IsOn());
++    });
++}
++
++} // namespace SelfUpdate
++
++#else
++
++namespace SelfUpdate {
++
++void Run() {}
++
++void AddSwitch(QMenu*) {}
++
++} // namespace SelfUpdate
++
++#endif
+diff --git a/src/citra_qt/self_update.h b/src/citra_qt/self_update.h
+new file mode 100644
+index 000000000..397354282
+--- /dev/null
++++ b/src/citra_qt/self_update.h
+@@ -0,0 +1,20 @@
++// Copyright Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++#pragma once
++
++class QMenu;
++
++/// Keeps the AppImage the program runs from at the newest release of the repository it is built in
++namespace SelfUpdate {
++
++/// Looks for a newer AppImage, and if there is one puts it in the place of this one and starts it
++/// in this process with the same arguments: it does not return then. In every other case, as when
++/// there is no network, it returns and the program goes on as it is.
++void Run();
++
++/// Adds the switch for it to a menu
++void AddSwitch(QMenu* menu);
++
++} // namespace SelfUpdate
+-- 
+2.43.0
+
