@@ -6,7 +6,7 @@ on:
     - cron: '23 * * * *'
   push:
     branches: [main]
-    paths: ['patches/**']
+    paths: ['patches/**', 'select-patches.sh']
   workflow_dispatch:
     inputs:
       force: {description: Build even if nothing changed, type: boolean, default: false}
@@ -30,7 +30,8 @@ jobs:
       tag: ${{ steps.pick.outputs.tag }}
       sha: ${{ steps.pick.outputs.sha }}
       key: ${{ steps.pick.outputs.key }}
-      build: ${{ steps.pick.outputs.build }}
+      build: ${{ steps.patches.outputs.fit }}
+      unfit: ${{ steps.patches.outputs.unfit }}
       mods: ${{ steps.patches.outputs.mods }}
     env:
       GH_TOKEN: ${{ github.token }}
@@ -47,7 +48,7 @@ jobs:
           [[ "$tag" =~ ^[0-9a-f]{7,40}(-rc)?$ ]] || { echo "::error::Unexpected tag '$tag'"; exit 1; }
           sha=$(gh api "repos/$UPSTREAM_REPO/commits/$tag" -q .sha)
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          key=${sha:0:9}-$(cat /tmp/feral/patches/*.patch patches/*.patch | sha256sum | cut -c1-12)
+          key=${sha:0:9}-$(cat /tmp/feral/patches/*.patch patches/* select-patches.sh | sha256sum | cut -c1-12)
           body=$(gh release view --json body -q .body 2> /dev/null || true)
           last=$(sed -n 's/^Upstream: \([0-9a-f]\{40\}\).*/\1/p' <<< "$body" | head -1)
           build=true
@@ -68,12 +69,15 @@ jobs:
           set -euo pipefail
           git clone -q --filter=blob:none "$UPSTREAM" /tmp/src
           git -C /tmp/src checkout -q "${{ steps.pick.outputs.sha }}"
-          bash select-patches.sh /tmp/src /tmp/feral /tmp/chosen
+          # Not a failed run, which would mean a second email beside the issue's
+          if ! bash select-patches.sh /tmp/src /tmp/feral /tmp/chosen; then
+            echo "::warning::The patches do not fit this Azahar RF"; echo "unfit=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           ls /tmp/chosen
           n=$(find /tmp/src/src/android/app/src/main/assets/bundled_mods -type f \( -name '*.ini' -o -name '*.ips' \) | wc -l)
-          [ "$n" -gt 0 ]; echo "mods=$n" >> "$GITHUB_OUTPUT"
+          [ "$n" -gt 0 ]; echo "mods=$n" >> "$GITHUB_OUTPUT"; echo "fit=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
-        if: steps.pick.outputs.build == 'true'
+        if: steps.patches.outputs.fit == 'true'
         with: {name: patches, path: /tmp/chosen}
       # GitHub stops schedules after 60 days without commits; this resets that
       - name: Keep the schedule alive
@@ -195,9 +199,13 @@ jobs:
           notes=$(printf 'Azahar RF [%s](https://github.com/%s/releases/tag/%s) for Linux arm64, with the Mods menu.\nRight-click a game > Mods... It updates itself when opened.\n\nUpstream: %s\nKey: %s' "$TAG" "$UPSTREAM_REPO" "$TAG" "$SHA" "$KEY")
           gh release create "$name" Azahar-RF.AppImage Azahar-RF.AppImage.sha256 --target "$GITHUB_SHA" \
             --title "Azahar RF $TAG with Mods menu" --notes "$notes" --latest
+          # What failed before is out of date now
+          gh issue list --state open --limit 100 --json number,title \
+            -q '.[] | select(.title | test("^Azahar RF .* could not be built")) | .number' |
+            while read -r n; do gh issue close "$n" --comment "$name is out and works." || true; done
   report:
     needs: [check, build, publish]
-    if: failure() && needs.check.outputs.key != ''
+    if: always() && needs.check.outputs.key != '' && (needs.check.outputs.unfit == 'true' || contains(needs.*.result, 'failure'))
     runs-on: ubuntu-latest
     steps:
       - env:
