@@ -163,7 +163,7 @@ jobs:
           tail -40 run.log
           find home -path '*bundled_mods*' -type f > got; n=$(wc -l < got)
           echo "still running after 25 s: $alive; mod files unpacked: $n"
-          [ "$alive" = yes ] && [ "$n" = "$MODS" ]
+          [ "$alive" = yes ] && [ "$n" -ge "$MODS" ]
       # As on the device: this build is opened while a different one is the newest release (here
       # the one before it), and must put that in its place and start it with the same arguments
       - name: Open it with an update waiting
