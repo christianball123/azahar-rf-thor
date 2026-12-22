@@ -1,0 +1,491 @@
+From 041ba4681d79974ac52552a024bd0367f6c299d4 Mon Sep 17 00:00:00 2001
+From: FeralAI <13342258+FeralAI@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:06:31 +0000
+Subject: drm-lease: windows, pacing and refresh fixes
+
+Follow-ups to the DRM lease output:
+
+- Keep Separate Windows while a panel is leased: leaving it stopped
+  rendering to the panel. While leased, the layout hotkey swaps screens
+  instead, a layout picked in the menu or settings is kept for after the
+  game, and settings save the player's layout rather than the forced one.
+- Don't let the panel's vblank block emulation. Its VK_KHR_display surface
+  only offers FIFO, so present the panel on its own thread regardless of
+  the async presentation setting (it then draws straight into its
+  swapchain images), skip a queued frame when a newer one is ready, and
+  keep two spare frames on the copy path.
+- Match the panel's refresh to the main screen. When the panel offers
+  several refresh rates at its size, the DRM display surface takes the one
+  closest to the compositor's main output (gamescope reports it on its
+  wl_output). Every 30 frames the present thread checks for a new main
+  refresh and remakes the panel's surface and swapchain at the matching
+  mode, on both the copy and the direct present path.
+  AZAHAR_DRM_LEASE_REFRESH=preferred keeps the first mode at that size; a
+  number picks the closest rate in Hz.
+---
+ src/citra_qt/citra_qt.cpp                     | 39 +++++++++
+ src/citra_qt/citra_qt.h                       |  3 +
+ src/citra_qt/drm_lease/drm_lease_client.cpp   | 21 +++++
+ src/citra_qt/drm_lease/drm_lease_client.h     |  6 ++
+ src/citra_qt/drm_lease/drm_lease_window.cpp   | 30 ++++++-
+ src/citra_qt/drm_lease/drm_lease_window.h     |  2 +
+ src/core/frontend/emu_window.h                |  2 +
+ .../renderer_vulkan/vk_platform.cpp           | 26 +++++-
+ .../renderer_vulkan/vk_present_window.cpp     | 81 ++++++++++++++++++-
+ .../renderer_vulkan/vk_present_window.h       | 10 +++
+ 10 files changed, 212 insertions(+), 8 deletions(-)
+
+diff --git a/src/citra_qt/citra_qt.cpp b/src/citra_qt/citra_qt.cpp
+index a0fe50bec..c50cf9446 100644
+--- a/src/citra_qt/citra_qt.cpp
++++ b/src/citra_qt/citra_qt.cpp
+@@ -3042,11 +3042,28 @@ void GMainWindow::ChangeScreenLayout() {
+     }
+ 
+     Settings::values.layout_option = new_layout;
++#ifdef ENABLE_DRM_LEASE
++    HoldDrmLeaseLayout();
++#endif
+     SyncMenuUISettings();
+     system.ApplySettings();
+     UpdateSecondaryWindowVisibility();
+ }
+ 
++#ifdef ENABLE_DRM_LEASE
++bool GMainWindow::HoldDrmLeaseLayout() {
++    if (!drm_lease_window ||
++        Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows) {
++        return false;
++    }
++    drm_lease_saved_layout = Settings::values.layout_option.GetValue();
++    Settings::values.layout_option.SetValue(Settings::LayoutOption::SeparateWindows);
++    LOG_INFO(Frontend, "drm-lease: layout change kept for after the game; the second screen "
++                       "stays on the leased panel");
++    return true;
++}
++#endif
++
+ void GMainWindow::ChangeSmallScreenPosition() {
+     Settings::SmallScreenPosition new_position = Settings::SmallScreenPosition::BottomRight;
+ 
+@@ -3119,6 +3136,14 @@ void GMainWindow::AdjustSpeedLimit(bool increase) {
+ }
+ 
+ void GMainWindow::ToggleScreenLayout() {
++#ifdef ENABLE_DRM_LEASE
++    if (drm_lease_window) {
++        // Leaving Separate Windows would stop the leased panel; swap the
++        // screens between the two panels instead.
++        TriggerSwapScreens();
++        return;
++    }
++#endif
+     const Settings::LayoutOption new_layout = []() {
+         const Settings::LayoutOption current_layout = Settings::values.layout_option.GetValue();
+         std::vector<Settings::LayoutOption> layouts_to_cycle =
+@@ -3218,6 +3243,9 @@ void GMainWindow::OnConfigure() {
+     game_list->SetDirectoryWatcherEnabled(true);
+     if (result == QDialog::Accepted) {
+         configureDialog.ApplyConfiguration();
++#ifdef ENABLE_DRM_LEASE
++        HoldDrmLeaseLayout();
++#endif
+         InitializeHotkeys();
+         if (UISettings::values.theme != old_theme) {
+             UpdateUITheme();
+@@ -3238,7 +3266,18 @@ void GMainWindow::OnConfigure() {
+         emit UpdateThemedIcons();
+         SyncMenuUISettings();
+         game_list->RefreshGameDirectory();
++#ifdef ENABLE_DRM_LEASE
++        // Save the player's layout, not the one forced for the leased panel.
++        if (drm_lease_window) {
++            Settings::values.layout_option.SetValue(drm_lease_saved_layout);
++            config->Save();
++            Settings::values.layout_option.SetValue(Settings::LayoutOption::SeparateWindows);
++        } else {
++            config->Save();
++        }
++#else
+         config->Save();
++#endif
+         if (UISettings::values.hide_mouse && emulation_running) {
+             setMouseTracking(true);
+             mouse_hide_timer.start();
+diff --git a/src/citra_qt/citra_qt.h b/src/citra_qt/citra_qt.h
+index fb0432f74..2cdb08771 100644
+--- a/src/citra_qt/citra_qt.h
++++ b/src/citra_qt/citra_qt.h
+@@ -381,6 +381,9 @@ private:
+ #ifdef ENABLE_DRM_LEASE
+     std::unique_ptr<Frontend::DrmLeaseWindow> drm_lease_window;
+     Settings::LayoutOption drm_lease_saved_layout{};
++    /// While a panel is leased, keeps the layout on Separate Windows and saves
++    /// any other choice for after the game. Returns true if it was put back.
++    bool HoldDrmLeaseLayout();
+ #endif
+ 
+     GameListPlaceholder* game_list_placeholder;
+diff --git a/src/citra_qt/drm_lease/drm_lease_client.cpp b/src/citra_qt/drm_lease/drm_lease_client.cpp
+index c882856c9..8ddedaa47 100644
+--- a/src/citra_qt/drm_lease/drm_lease_client.cpp
++++ b/src/citra_qt/drm_lease/drm_lease_client.cpp
+@@ -28,9 +28,27 @@ struct DrmLeaseClientCallbacks {
+             }
+             client->device = static_cast<wp_drm_lease_device_v1*>(
+                 wl_registry_bind(registry, name, &wp_drm_lease_device_v1_interface, 1u));
++        } else if (std::strcmp(interface, wl_output_interface.name) == 0 && !client->output) {
++            // gamescope's output reports the main screen's current refresh.
++            client->output = static_cast<wl_output*>(
++                wl_registry_bind(registry, name, &wl_output_interface, 1u));
++            wl_output_add_listener(client->output, &outputListener, data);
+         }
+     }
+ 
++    static void OutputGeometry(void*, wl_output*, s32, s32, s32, s32, s32, const char*,
++                               const char*, s32) {}
++    static void OutputMode(void* data, wl_output*, u32 flags, s32, s32, s32 refresh) {
++        auto* client = static_cast<DrmLeaseClient*>(data);
++        if ((flags & WL_OUTPUT_MODE_CURRENT) && refresh > 0) {
++            client->output_refresh_mhz = refresh;
++        }
++    }
++    static constexpr wl_output_listener outputListener = {
++        .geometry = OutputGeometry,
++        .mode = OutputMode,
++    };
++
+     static void RegistryGlobalRemove(void* data, wl_registry* registry, u32 name) {}
+ 
+     static void DeviceDrmFd(void* data, wp_drm_lease_device_v1* device, s32 fd) {
+@@ -244,6 +262,9 @@ DrmLeaseClient::~DrmLeaseClient() {
+         wl_display_flush(display);
+         wp_drm_lease_device_v1_destroy(device);
+     }
++    if (output) {
++        wl_output_destroy(output);
++    }
+     if (registry) {
+         wl_registry_destroy(registry);
+     }
+diff --git a/src/citra_qt/drm_lease/drm_lease_client.h b/src/citra_qt/drm_lease/drm_lease_client.h
+index 0a50caf5b..95af55349 100644
+--- a/src/citra_qt/drm_lease/drm_lease_client.h
++++ b/src/citra_qt/drm_lease/drm_lease_client.h
+@@ -44,6 +44,10 @@ private:
+     bool DispatchUntil(const std::function<bool()>& condition, int timeout_ms);
+ 
+ public:
++    // The compositor's (first) output refresh in mHz, 0 when not known.
++    int GetOutputRefreshMhz() const {
++        return output_refresh_mhz;
++    }
+     int GetLeaseFd() const {
+         return lease_fd;
+     }
+@@ -67,6 +71,8 @@ private:
+     wl_registry* registry = nullptr;
+     wp_drm_lease_device_v1* device = nullptr;
+     wp_drm_lease_v1* lease = nullptr;
++    struct wl_output* output = nullptr;
++    int output_refresh_mhz = 0;
+ 
+     std::vector<ConnectorOffer> connectors;
+     int enum_fd = -1;
+diff --git a/src/citra_qt/drm_lease/drm_lease_window.cpp b/src/citra_qt/drm_lease/drm_lease_window.cpp
+index 777d281f5..71b68515e 100644
+--- a/src/citra_qt/drm_lease/drm_lease_window.cpp
++++ b/src/citra_qt/drm_lease/drm_lease_window.cpp
+@@ -2,7 +2,9 @@
+ // Licensed under GPLv2 or any later version
+ // Refer to the license.txt file included.
+ 
++#include <cstdlib>
+ #include <cstring>
++#include <string>
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
+ 
+@@ -84,9 +86,20 @@ int ReadPanelOrientation(int lease_fd, u32 connector_id) {
+ 
+ DrmLeaseWindow::DrmLeaseWindow() : EmuWindow(true) {}
+ 
++// Called from the renderer's present thread, which then picks up a changed
++// drm_mode_refresh and moves the panel to the closest mode.
+ void DrmLeaseWindow::PollEvents() {
+-    if (client) {
+-        client->PumpEvents();
++    if (!client) {
++        return;
++    }
++    client->PumpEvents();
++    if (follow_main_refresh) {
++        const u32 refresh = static_cast<u32>(client->GetOutputRefreshMhz());
++        if (refresh > 0 && refresh != window_info.drm_mode_refresh) {
++            LOG_INFO(Frontend, "drm-lease: main screen refresh now {:.3f} Hz",
++                     refresh / 1000.0);
++            window_info.drm_mode_refresh = refresh;
++        }
+     }
+ }
+ 
+@@ -126,6 +139,19 @@ bool DrmLeaseWindow::Initialize(const std::string& connector_name, int rotation,
+     window_info.drm_connector_id = client->GetConnectorId();
+     window_info.drm_mode_width = mode_width;
+     window_info.drm_mode_height = mode_height;
++    // AZAHAR_DRM_LEASE_REFRESH: "main" (default) matches the main screen's
++    // refresh and follows it when it changes, "preferred" keeps the first mode
++    // at the panel's size, a number picks the closest Hz.
++    {
++        const char* env = std::getenv("AZAHAR_DRM_LEASE_REFRESH");
++        const std::string policy = env && env[0] ? env : "main";
++        if (policy == "main") {
++            follow_main_refresh = true;
++            window_info.drm_mode_refresh = static_cast<u32>(client->GetOutputRefreshMhz());
++        } else if (policy != "preferred") {
++            window_info.drm_mode_refresh = static_cast<u32>(std::atoi(policy.c_str()) * 1000);
++        }
++    }
+ 
+     UpdateCurrentFramebufferLayout(mode_width, mode_height);
+ 
+diff --git a/src/citra_qt/drm_lease/drm_lease_window.h b/src/citra_qt/drm_lease/drm_lease_window.h
+index 953e469b5..9bc9cbaf1 100644
+--- a/src/citra_qt/drm_lease/drm_lease_window.h
++++ b/src/citra_qt/drm_lease/drm_lease_window.h
+@@ -43,6 +43,8 @@ private:
+     u32 mode_height = 0;
+     bool rotate90 = false;
+     bool flip180 = false;
++    // AZAHAR_DRM_LEASE_REFRESH=main: follow the main screen's refresh.
++    bool follow_main_refresh = false;
+ };
+ 
+ } // namespace Frontend
+diff --git a/src/core/frontend/emu_window.h b/src/core/frontend/emu_window.h
+index bfd3f13ca..9df40d7fb 100644
+--- a/src/core/frontend/emu_window.h
++++ b/src/core/frontend/emu_window.h
+@@ -172,6 +172,8 @@ public:
+         int drm_lease_fd = -1;
+         u32 drm_connector_id = 0;
+         u32 drm_mode_width = 0;
++        // Refresh to match in mHz (0: the first mode at that size).
++        u32 drm_mode_refresh = 0;
+         u32 drm_mode_height = 0;
+     };
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_platform.cpp b/src/video_core/renderer_vulkan/vk_platform.cpp
+index e77f94155..b8d04564f 100644
+--- a/src/video_core/renderer_vulkan/vk_platform.cpp
++++ b/src/video_core/renderer_vulkan/vk_platform.cpp
+@@ -150,7 +150,12 @@ static vk::SurfaceKHR CreateDrmDisplaySurface(vk::Instance instance,
+ 
+         const vk::DisplayKHR display =
+             physical_device.getDrmDisplayEXT(info.drm_lease_fd, info.drm_connector_id);
+-        physical_device.acquireDrmDisplayEXT(info.drm_lease_fd, display);
++        try {
++            physical_device.acquireDrmDisplayEXT(info.drm_lease_fd, display);
++        } catch (const vk::SystemError& err) {
++            // Already ours when the surface is recreated for a new mode.
++            LOG_DEBUG(Render_Vulkan, "acquireDrmDisplayEXT: {}", err.what());
++        }
+ 
+         // The frontend sized its framebuffer from the DRM preferred mode;
+         // Vulkan does not order this list, so match it explicitly.
+@@ -159,11 +164,28 @@ static vk::SurfaceKHR CreateDrmDisplaySurface(vk::Instance instance,
+             LOG_CRITICAL(Render_Vulkan, "Leased display has no modes");
+             return {};
+         }
+-        const auto mode_it =
++        auto mode_it =
+             std::find_if(modes.begin(), modes.end(), [&](const vk::DisplayModePropertiesKHR& m) {
+                 return m.parameters.visibleRegion.width == info.drm_mode_width &&
+                        m.parameters.visibleRegion.height == info.drm_mode_height;
+             });
++        // The mode at that size with the closest refresh
++        if (mode_it != modes.end() && info.drm_mode_refresh > 0) {
++            const auto distance = [&](const vk::DisplayModePropertiesKHR& m) {
++                const s64 diff = static_cast<s64>(m.parameters.refreshRate) -
++                                 static_cast<s64>(info.drm_mode_refresh);
++                return diff < 0 ? -diff : diff;
++            };
++            for (auto it = modes.begin(); it != modes.end(); ++it) {
++                if (it->parameters.visibleRegion.width == info.drm_mode_width &&
++                    it->parameters.visibleRegion.height == info.drm_mode_height &&
++                    distance(*it) < distance(*mode_it)) {
++                    mode_it = it;
++                }
++            }
++            LOG_INFO(Render_Vulkan, "Leased display refresh {:.3f} Hz",
++                     mode_it->parameters.refreshRate / 1000.0);
++        }
+         if (mode_it == modes.end()) {
+             LOG_CRITICAL(Render_Vulkan, "Leased display has no {}x{} mode", info.drm_mode_width,
+                          info.drm_mode_height);
+diff --git a/src/video_core/renderer_vulkan/vk_present_window.cpp b/src/video_core/renderer_vulkan/vk_present_window.cpp
+index 4db8773d7..bd80cee52 100644
+--- a/src/video_core/renderer_vulkan/vk_present_window.cpp
++++ b/src/video_core/renderer_vulkan/vk_present_window.cpp
+@@ -120,9 +120,12 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
+       vsync_enabled{Settings::values.use_vsync.GetValue()},
+       blit_supported{
+           CanBlitToSwapchain(instance.GetPhysicalDevice(), swapchain.GetSurfaceFormat().format)},
+-      use_present_thread{Settings::values.async_presentation.GetValue()},
++      use_present_thread{Settings::values.async_presentation.GetValue() ||
++                         emu_window.GetWindowInfo().type == Frontend::WindowSystemType::Drm},
+       is_main_window{!emu_window.isSecondary()},
+-      last_render_surface{emu_window.GetWindowInfo().render_surface}, copy_meter{instance} {
++      drop_stale_frames{emu_window.GetWindowInfo().type == Frontend::WindowSystemType::Drm},
++      last_render_surface{emu_window.GetWindowInfo().render_surface}, copy_meter{instance},
++      drm_refresh_in_use{emu_window.GetWindowInfo().drm_mode_refresh} {
+ #ifdef ANDROID
+     const bool use_front_buffer = FrontBuffer::IsDisplayEligibleNow(
+         is_main_window, low_refresh_rate, vsync_enabled, Settings::GetFrameLimit());
+@@ -148,8 +151,11 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
+ 
+     // Secondary front-buffer sleeps on CPU for the secondary panel's independent CRTC idle porch;
+     // giving it 4 offscreen frames avoids back-pressuring GetRenderFrame() on the primary display.
+-    const u32 num_images =
+-        use_front_buffer ? (is_main_window ? 2u : 4u) : swapchain.GetImageCount();
++    // Otherwise frames are copied into the swapchain, so the pool can be larger than it.
++    // With stale frames dropped, two spare frames keep emulation from waiting
++    // on the panel unless it runs over twice the panel's refresh rate.
++    const u32 num_images = use_front_buffer ? (is_main_window ? 2u : 4u)
++                                            : swapchain.GetImageCount() + (drop_stale_frames ? 2 : 0);
+     const vk::Device device = instance.GetDevice();
+ 
+     const vk::CommandPoolCreateInfo pool_info = {
+@@ -686,6 +692,12 @@ void PresentWindow::PresentThread(std::stop_token token) {
+         // Take the frame and notify anyone waiting
+         Frame* frame = present_queue.front();
+         present_queue.pop();
++        while (drop_stale_frames && !present_queue.empty()) {
++            // A newer frame is ready: skip this one rather than wait a vblank for it.
++            DropFrame(frame);
++            frame = present_queue.front();
++            present_queue.pop();
++        }
+         frame_cv.notify_one();
+ 
+         // By exchanging the lock ownership we take the swapchain lock
+@@ -702,6 +714,28 @@ void PresentWindow::PresentThread(std::stop_token token) {
+     }
+ }
+ 
++void PresentWindow::DropFrame(Frame* frame) {
++    // Consume its render_ready signal and signal present_done as a present would.
++    static constexpr vk::PipelineStageFlags wait_stage = vk::PipelineStageFlagBits::eAllCommands;
++    const vk::SubmitInfo submit_info = {
++        .waitSemaphoreCount = 1u,
++        .pWaitSemaphores = &frame->render_ready,
++        .pWaitDstStageMask = &wait_stage,
++    };
++    {
++        std::scoped_lock submit_lock{scheduler.submit_mutex};
++        try {
++            graphics_queue.submit(submit_info, frame->present_done);
++        } catch (vk::DeviceLostError& err) {
++            LOG_CRITICAL(Render_Vulkan, "Device lost dropping a frame: {}", err.what());
++            UNREACHABLE();
++        }
++    }
++    std::scoped_lock fl{free_mutex};
++    free_queue.push(frame);
++    free_cv.notify_one();
++}
++
+ void PresentWindow::DirectPresentThread(std::stop_token token) {
+     Common::SetCurrentThreadName("VulkanPresent");
+     Common::Checked::SetRole(Common::Checked::Role::Present);
+@@ -774,6 +808,25 @@ void PresentWindow::DirectPresentThread(std::stop_token token) {
+ 
+ bool PresentWindow::IsOutdated() {
+ #ifndef ANDROID
++    // A leased panel follows the main screen's refresh. The copy path checks before each
++    // copy; here, poll every 30 frames and make a new surface when it changes.
++    if (drop_stale_frames && ++drm_poll_frames >= 30) {
++        drm_poll_frames = 0;
++        emu_window.PollEvents();
++        const u32 wanted = emu_window.GetWindowInfo().drm_mode_refresh;
++        if (wanted != drm_refresh_in_use) [[unlikely]] {
++            drm_refresh_in_use = wanted;
++            const vk::SurfaceKHR new_surface = [&] {
++                std::scoped_lock submit_lock{scheduler.submit_mutex};
++                graphics_queue.waitIdle();
++                return CreateSurface(instance.GetInstance(), emu_window);
++            }();
++            if (new_surface) {
++                surface = next_surface = new_surface;
++                return true;
++            }
++        }
++    }
+     // Recreate the swapchain when the window size or vsync setting changes, as the copy path
+     // does. Wayland and MoltenVK don't report a resize as out of date, so compare sizes here.
+     const bool use_vsync = Settings::values.use_vsync.GetValue();
+@@ -994,6 +1047,26 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+     }
+ 
+ #ifndef ANDROID
++    // A leased panel follows the main screen's refresh: poll every 30 frames
++    // and make a new surface when it changes.
++    if (drop_stale_frames && ++drm_poll_frames >= 30) {
++        drm_poll_frames = 0;
++        emu_window.PollEvents();
++        const u32 wanted = emu_window.GetWindowInfo().drm_mode_refresh;
++        if (wanted != drm_refresh_in_use) [[unlikely]] {
++            drm_refresh_in_use = wanted;
++            const vk::SurfaceKHR new_surface = [&] {
++                std::scoped_lock submit_lock{scheduler.submit_mutex};
++                graphics_queue.waitIdle();
++                return CreateSurface(instance.GetInstance(), emu_window);
++            }();
++            if (new_surface) {
++                surface = next_surface = new_surface;
++                recreate_swapchain(false);
++            }
++        }
++    }
++
+     const bool use_vsync = Settings::values.use_vsync.GetValue();
+     const bool size_changed =
+         swapchain.GetWidth() != frame->width || swapchain.GetHeight() != frame->height;
+diff --git a/src/video_core/renderer_vulkan/vk_present_window.h b/src/video_core/renderer_vulkan/vk_present_window.h
+index cbed54914..f67ce1a6e 100644
+--- a/src/video_core/renderer_vulkan/vk_present_window.h
++++ b/src/video_core/renderer_vulkan/vk_present_window.h
+@@ -168,6 +168,9 @@ public:
+ private:
+     void PresentThread(std::stop_token token);
+ 
++    /// Drm windows: drop a queued frame without showing it (see drop_stale_frames)
++    void DropFrame(Frame* frame);
++
+     void CopyToSwapchain(Frame* frame);
+ 
+     // With frames that are images of the swapchain:
+@@ -240,6 +243,9 @@ private:
+     /// Whether the swapchain shows every image and tells when, which pacing needs
+     std::atomic_bool can_pace{};
+     u32 next_present_id{};
++    // A leased DRM panel only offers FIFO. Its frames go through the present
++    // thread and the newest one wins, so the panel's vblank never blocks emulation.
++    bool drop_stale_frames{false};
+     void* last_render_surface{};
+     GpuSpanMeter copy_meter;
+ 
+@@ -291,6 +297,10 @@ private:
+     /// For the log: frames that got their image late, and for how long the render thread waited
+     std::atomic<u32> late_count{};
+     std::atomic<u64> late_wait_ns{};
++    // Drm windows: the refresh the panel surface was made for, and a frame
++    // counter for polling the window for a new one.
++    u32 drm_refresh_in_use{};
++    u32 drm_poll_frames{};
+     /// Window size the swapchain was last created for (direct path)
+     u32 made_width{};
+     u32 made_height{};
+-- 
+2.34.1
+

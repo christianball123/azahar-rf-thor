@@ -1,0 +1,298 @@
+From bf3a6bc20b17a3271c8c5e5ec9d7d074a132bdf2 Mon Sep 17 00:00:00 2001
+From: FeralAI <13342258+FeralAI@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 06:52:39 +0000
+Subject: video_core: draw the missing edge pixels
+
+Games often draw full-screen passes a fraction of a pixel inside the
+viewport. The console still writes every pixel, because every pixel
+centre is covered. When upscaled, the host pixels between the quad's
+edge and the viewport edge are not written, leaving a line at the edge
+of the picture without the pass's effect, or showing what it should
+have covered.
+
+Metroid: Samus Returns draws its glow 0.21 px inside, into the right
+eye's buffer. With Disable Right Eye Rendering on, the missed row kept
+the buffer's clear colour, which showed as a coloured line at the right
+edge of the screen, changing from room to room.
+
+PicaCore now reports, for colour-only full-screen quads that cover every
+pixel centre but not the edges (DrawHints::edge_gaps), how far each edge
+falls short. The Vulkan renderer then draws each missed strip with the
+same draw, its viewport shifted by whole host pixels and its scissor
+limited to the strip, so each pixel gets the value of the nearest
+covered one, as on the console. Corners missed on two edges are shifted
+both ways; edges whose two vertices sit at different insets are left
+alone.
+---
+ src/video_core/pica/draw_facts.cpp            |  26 ++++-
+ src/video_core/pica/pica_core.cpp             |  19 ++++
+ src/video_core/pica/pica_core.h               |   5 +-
+ src/video_core/rasterizer_interface.h         |   4 +
+ .../renderer_vulkan/vk_rasterizer.cpp         | 104 ++++++++++++++++++
+ .../renderer_vulkan/vk_rasterizer.h           |   9 ++
+ 6 files changed, 165 insertions(+), 2 deletions(-)
+
+diff --git a/src/video_core/pica/draw_facts.cpp b/src/video_core/pica/draw_facts.cpp
+index ede6b8470..062e579e7 100644
+--- a/src/video_core/pica/draw_facts.cpp
++++ b/src/video_core/pica/draw_facts.cpp
+@@ -291,7 +291,10 @@ bool PicaCore::IsMultiQuadFullScreenFlat(bool is_indexed) {
+     return classifier.CoversViewport();
+ }
+ 
+-bool PicaCore::CoversViewport(bool is_indexed, bool* exactly) {
++bool PicaCore::CoversViewport(bool is_indexed, bool* exactly, std::array<f32, 4>* gaps) {
++    if (gaps != nullptr) {
++        *gaps = {};
++    }
+     using Topology = PipelineRegs::TriangleTopology;
+     const auto& pipeline = regs.internal.pipeline;
+     if (pipeline.use_gs != PipelineRegs::UseGS::No || !primitive_assembler.IsEmpty()) {
+@@ -440,6 +443,27 @@ bool PicaCore::CoversViewport(bool is_indexed, bool* exactly) {
+     if (exactly != nullptr) {
+         *exactly = at_corners;
+     }
++    if (gaps != nullptr) {
++        // Only straight edges, with both vertices at the same inset
++        constexpr f32 EDGE_TOLERANCE = 1.f / 64.f;
++        std::array<f32, 4> least;
++        least.fill(std::numeric_limits<f32>::max());
++        std::array<f32, 4> most;
++        most.fill(std::numeric_limits<f32>::lowest());
++        for (u32 index = 0; index < count; ++index) {
++            // Offsets are positive outward, so a vertex inside its corner has a gap
++            const u32 side_x = (corners[index] & 1) != 0 ? 1 : 0;
++            const u32 side_y = (corners[index] & 2) != 0 ? 3 : 2;
++            least[side_x] = std::min(least[side_x], -offsets[index].x);
++            most[side_x] = std::max(most[side_x], -offsets[index].x);
++            least[side_y] = std::min(least[side_y], -offsets[index].y);
++            most[side_y] = std::max(most[side_y], -offsets[index].y);
++        }
++        for (u32 side = 0; side < 4; side++) {
++            (*gaps)[side] =
++                most[side] > 0.f && most[side] - least[side] <= EDGE_TOLERANCE ? most[side] : 0.f;
++        }
++    }
+     return true;
+ }
+ 
+diff --git a/src/video_core/pica/pica_core.cpp b/src/video_core/pica/pica_core.cpp
+index 15d3c5ec7..2b86b5900 100644
+--- a/src/video_core/pica/pica_core.cpp
++++ b/src/video_core/pica/pica_core.cpp
+@@ -1706,6 +1706,25 @@ void PicaCore::DrawArrays(bool is_indexed) {
+         if (TexelBoundsOfDraw(is_indexed, texel_bounds)) {
+             hints.texel_bounds = &texel_bounds;
+         }
++        // Upscaled, a full-screen pass drawn slightly inside the viewport misses the edge
++        // pixels. The renderer fills them (RasterizerVulkan::PlanEdgeFills). Colour-only
++        // passes, since the fill copies neighbouring values.
++        if (rasterizer->IsUpscaled() && !facts.CoverTestIsCostly() && facts.CoversViewport() &&
++            !facts.CoversViewportExactly()) {
++            const auto& framebuffer = regs.internal.framebuffer;
++            const auto& merger = framebuffer.output_merger;
++            const bool writes_depth_or_stencil =
++                framebuffer.framebuffer.allow_depth_stencil_write != 0 &&
++                (merger.depth_write_enable ||
++                 (framebuffer.HasStencil() && merger.stencil_test.enable &&
++                  merger.stencil_test.write_mask != 0));
++            std::array<f32, 4> gaps{};
++            if (!writes_depth_or_stencil && !framebuffer.framebuffer.IsFlipped() &&
++                own_pixel_units == 0 && CoversViewport(is_indexed, nullptr, &gaps) &&
++                std::ranges::any_of(gaps, [](f32 gap) { return gap > 0.f; })) {
++                hints.edge_gaps = gaps;
++            }
++        }
+         // A draw over all of its area whose colour comes from its vertices can be a clear in all
+         // but name (a quad games clear a target with).
+         if (hints.overwrites_color) {
+diff --git a/src/video_core/pica/pica_core.h b/src/video_core/pica/pica_core.h
+index cc6bd2798..9d323d909 100644
+--- a/src/video_core/pica/pica_core.h
++++ b/src/video_core/pica/pica_core.h
+@@ -288,7 +288,10 @@ private:
+     ShaderEngine& EngineForFewVertices();
+ 
+     /// Geometry cover & texture/colour/depth probes (draw_facts.cpp).
+-    bool CoversViewport(bool is_indexed, bool* exactly = nullptr);
++    /// gaps: for a quad covering the viewport, how far it stops short of each edge (left,
++    /// right, bottom, top) in console pixels
++    bool CoversViewport(bool is_indexed, bool* exactly = nullptr,
++                        std::array<f32, 4>* gaps = nullptr);
+     bool MeshCoversViewport(bool is_indexed, bool* exactly);
+     bool LargeMeshCoversPixels(bool is_indexed, u64 state, bool* exact_edges = nullptr);
+     template <typename Sink>
+diff --git a/src/video_core/rasterizer_interface.h b/src/video_core/rasterizer_interface.h
+index 3067eb66c..803835a7f 100644
+--- a/src/video_core/rasterizer_interface.h
++++ b/src/video_core/rasterizer_interface.h
+@@ -61,6 +61,10 @@ struct DrawHints {
+     std::optional<std::array<u8, 4>> vertex_colour;
+     std::optional<float> vertex_depth;
+     const DrawTexelBounds* texel_bounds{};
++    /// How far a full-viewport quad stops short of each edge, in console pixels (left, right,
++    /// bottom, top). The console still draws those pixels; upscaled, the host pixels there
++    /// are missed.
++    std::optional<std::array<f32, 4>> edge_gaps;
+ };
+ 
+ class RasterizerInterface {
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 3fe2d6784..86c05ec2a 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -945,6 +945,13 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed, u64 culled_t
+     draw.reads_target = own_pixel != 0;
+     KeepPassOpen();
+     HoldOrRecord(draw);
++    // Redraw the quad over the edge pixels it misses
++    for (const EdgeFill& fill : edge_fills) {
++        HeldDraw edge = draw;
++        edge.info.dynamic_info.viewport = fill.viewport;
++        edge.info.dynamic_info.scissor = fill.scissor;
++        HoldOrRecord(edge);
++    }
+     draw_recorded = true;
+     if (stood_in) {
+         pipeline_cache.RestoreShader(ProgramType::FS, own_shader);
+@@ -952,6 +959,99 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed, u64 culled_t
+     return true;
+ }
+ 
++void RasterizerVulkan::PlanEdgeFills(const VideoCore::DrawHints& hints,
++                                     const VideoCore::ViewportInfo& viewport) {
++    // Games often draw full-screen passes a fraction of a pixel inside the viewport. The
++    // console still writes every pixel, since each pixel centre is covered, but upscaled the
++    // host pixels at the edge are missed. Metroid: Samus Returns draws its glow 0.21 px
++    // inside, which left a coloured line at the screen edge.
++    //
++    // Each missed strip is redrawn with the viewport shifted by whole host pixels and the
++    // scissor limited to the strip, so it gets the nearest covered pixel's value.
++    const auto& gaps = *hints.edge_gaps;
++    const Common::Rectangle<u32> scissor = pipeline_info.dynamic_info.scissor;
++    const Common::Rectangle<f32> moved_from = pipeline_info.dynamic_info.viewport;
++    // Host pixels per console pixel
++    const f32 width = Pica::f24::FromRaw(regs.rasterizer.viewport_size_x).ToFloat32() * 2.f;
++    const f32 height = Pica::f24::FromRaw(regs.rasterizer.viewport_size_y).ToFloat32() * 2.f;
++    if (!(width >= 1.f && height >= 1.f)) {
++        return;
++    }
++    const f32 scale_x = viewport.width / width;
++    const f32 scale_y = viewport.height / height;
++    // More than a pixel inside isn't a full-screen pass
++    constexpr f32 MOST_GAP = 1.f;
++    struct Strip {
++        s32 from{};
++        s32 to{};
++        f32 move{};
++        bool Empty() const {
++            return to <= from;
++        }
++    };
++    const auto plan = [&](f32 gap, f32 scale, bool along_x, bool far_side) -> Strip {
++        if (!(gap > 0.f) || gap > MOST_GAP || !(scale > 1.f)) {
++            return Strip{};
++        }
++        const f32 low = along_x ? viewport.x : viewport.y;
++        const f32 size = along_x ? viewport.width : viewport.height;
++        const s32 first = static_cast<s32>(along_x ? scissor.left : scissor.bottom);
++        const s32 end = static_cast<s32>(along_x ? scissor.right : scissor.top);
++        // Host pixels whose centre is outside the quad's edge (or on it, which the fill rule
++        // excludes), and the shift that maps the outermost one onto the first covered pixel
++        Strip strip;
++        if (!far_side) {
++            const f32 edge = low + gap * scale;
++            strip.from = first;
++            strip.to = std::min(end, static_cast<s32>(std::ceil(edge - 0.5f)));
++            strip.move = -std::ceil(edge - (static_cast<f32>(strip.from) + 0.5f));
++        } else {
++            const f32 edge = low + size - gap * scale;
++            strip.from = std::max(first, static_cast<s32>(std::ceil(edge - 0.5f)));
++            strip.to = end;
++            strip.move = std::floor((static_cast<f32>(strip.to - 1) + 0.5f) - edge) + 1.f;
++        }
++        if (strip.to <= strip.from || strip.move == 0.f) {
++            return Strip{};
++        }
++        return strip;
++    };
++    const std::array<Strip, 4> strips{
++        plan(gaps[0], scale_x, true, false), plan(gaps[1], scale_x, true, true),
++        plan(gaps[2], scale_y, false, false), plan(gaps[3], scale_y, false, true)};
++    const auto add = [&](const Strip* along_x, const Strip* along_y) {
++        EdgeFill fill{moved_from, scissor};
++        if (along_x != nullptr) {
++            fill.viewport.left += along_x->move;
++            fill.viewport.right += along_x->move;
++            fill.scissor.left = static_cast<u32>(along_x->from);
++            fill.scissor.right = static_cast<u32>(along_x->to);
++        }
++        if (along_y != nullptr) {
++            fill.viewport.top += along_y->move;
++            fill.viewport.bottom += along_y->move;
++            fill.scissor.bottom = static_cast<u32>(along_y->from);
++            fill.scissor.top = static_cast<u32>(along_y->to);
++        }
++        edge_fills.push_back(fill);
++    };
++    for (const Strip& strip : strips) {
++        if (strip.Empty()) {
++            continue;
++        }
++        const bool is_x = &strip < &strips[2];
++        add(is_x ? &strip : nullptr, is_x ? nullptr : &strip);
++    }
++    // Corners where two edges fall short: shift along both
++    for (const Strip* x : {&strips[0], &strips[1]}) {
++        for (const Strip* y : {&strips[2], &strips[3]}) {
++            if (!x->Empty() && !y->Empty() && edge_fills.size() < edge_fills.capacity()) {
++                add(x, y);
++            }
++        }
++    }
++}
++
+ void RasterizerVulkan::TellDrawReads() {
+     if (draw_reads_known) {
+         renderpass_cache.NoteDrawReads(
+@@ -1745,6 +1845,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
+         viewport.y + viewport.height,
+     };
+     pipeline_info.dynamic_info.scissor = draw_rect;
++    edge_fills.clear();
+     if (host_scissor) {
+         // The same pixels the shader's test would keep: those from x1, y1 up to x2, y2
+         const s32 left = std::max(static_cast<s32>(draw_rect.left), scissor_x1);
+@@ -1755,6 +1856,9 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
+             Common::Rectangle<u32>{static_cast<u32>(left), static_cast<u32>(top),
+                                    static_cast<u32>(right), static_cast<u32>(bottom)};
+     }
++    if (hints.edge_gaps && accelerate) {
++        PlanEdgeFills(hints, viewport);
++    }
+ 
+     // Whether the draw's depth can be drawn first, and whether it ends a run of draws held back
+     // for that: see DepthFirst for why these and no others
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index 9f576a034..4482023f7 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -268,6 +268,15 @@ private:
+     /// next one.
+     const Framebuffer* draw_framebuffer{};
+     Common::Rectangle<u32> draw_area{};
++    /// Edge strips a full-screen quad misses (DrawHints::edge_gaps), each with the shifted
++    /// viewport that redraws the quad over it
++    struct EdgeFill {
++        Common::Rectangle<f32> viewport;
++        Common::Rectangle<u32> scissor;
++    };
++    boost::container::static_vector<EdgeFill, 8> edge_fills;
++    /// Computes edge_fills for the current draw
++    void PlanEdgeFills(const VideoCore::DrawHints& hints, const VideoCore::ViewportInfo& viewport);
+     void KeepPassOpen();
+     /// Before a render pass ends: what was held of it is recorded
+     void PassEnds();
+-- 
+2.34.1
+

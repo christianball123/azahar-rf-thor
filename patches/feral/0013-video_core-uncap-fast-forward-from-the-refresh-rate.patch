@@ -1,0 +1,41 @@
+From 1e5f1ad843f532b01c72952cd694c43ceb25322b Mon Sep 17 00:00:00 2001
+From: FeralAI <13342258+FeralAI@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 01:07:24 +0000
+Subject: video_core: uncap fast forward from the refresh rate
+
+With frames drawn straight into the swapchain, the render thread waits
+for a free swapchain image on every frame, which held fast forward to
+the display's refresh rate (gamescope, for one, holds a fullscreen
+window's images until they are scanned out). While running faster than
+the console (a frame limit over 100%, or none), skip the frame when no
+image is free instead of waiting, since the display only shows the
+newest frame. At normal speed nothing changes.
+---
+ src/video_core/renderer_vulkan/vk_present_window.cpp | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/src/video_core/renderer_vulkan/vk_present_window.cpp b/src/video_core/renderer_vulkan/vk_present_window.cpp
+index bd80cee52..43cefbe5d 100644
+--- a/src/video_core/renderer_vulkan/vk_present_window.cpp
++++ b/src/video_core/renderer_vulkan/vk_present_window.cpp
+@@ -404,6 +404,17 @@ Frame* PresentWindow::GetRenderFrame() {
+ 
+     if (draws_into_swapchain) {
+         std::unique_lock lock{queue_mutex};
++        // When running faster than the console (turbo, or no limit), skip the frame if no image
++        // is free instead of waiting for one. The display only shows the newest frame, and
++        // waiting would hold the game to its refresh rate.
++        const double limit = Settings::GetFrameLimit();
++        if (free_queue.empty() && !surface_lost && (limit == 0.0 || limit > 100.0)) {
++            if (!wants_images) {
++                wants_images = true;
++                frame_cv.notify_all();
++            }
++            return nullptr;
++        }
+         const u32 experiments = Common::TraceMarkers::Experiments4();
+         // (Once one frame has its image coming, those after it queue up behind it)
+         const bool late = !surface_lost && image_shape.valid &&
+-- 
+2.34.1
+

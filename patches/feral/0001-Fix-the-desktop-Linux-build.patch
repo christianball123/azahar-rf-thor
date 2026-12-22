@@ -1,0 +1,146 @@
+From c997b1b3bfbd8c774880e208da9c9be3275b1b68 Mon Sep 17 00:00:00 2001
+From: FeralAI <13342258+FeralAI@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 02:16:35 +0000
+Subject: Fix the desktop Linux build
+
+core.cpp calls Core::NCE::NativeExecutionWanted() on every platform but
+included its header only where native execution is built. Also give two
+?: operands in program_analysis.cpp the same type, which GCC requires.
+
+Vulkan-Headers 1.4.370 dropped the beta VK_KHR_portability_subset
+extension, which only MoltenVK offers, so vk_instance.cpp no longer
+built against the system headers on rolling distributions (Arch). Leave
+its features and properties out where the headers don't define it.
+---
+ src/core/core.cpp                             |  2 +-
+ src/video_core/pica/program_analysis.cpp      |  8 ++---
+ .../renderer_vulkan/vk_instance.cpp           | 35 +++++++++++++------
+ 3 files changed, 29 insertions(+), 16 deletions(-)
+
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index 62b846291..f32c9a30d 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -30,10 +30,10 @@
+ #include "core/hle/service/cfg/cfg.h"
+ #include "core/hle/service/hid/hid.h"
+ #include "core/hle/service/ir/ir_user.h"
++#include "core/arm/nce/nce_support.h"
+ #ifdef CITRA_NCE
+ #include "core/arm/nce/arm_nce.h"
+ #include "core/arm/nce/nce_session.h"
+-#include "core/arm/nce/nce_support.h"
+ #endif
+ #if CITRA_ARCH(x86_64) || CITRA_ARCH(arm64)
+ #include "core/arm/dynarmic/arm_dynarmic.h"
+diff --git a/src/video_core/pica/program_analysis.cpp b/src/video_core/pica/program_analysis.cpp
+index 82ae0388b..e8172c4ec 100644
+--- a/src/video_core/pica/program_analysis.cpp
++++ b/src/video_core/pica/program_analysis.cpp
+@@ -523,9 +523,9 @@ const ProgramAnalysis::UniformsThatMatter* ProgramAnalysis::FloatUniformsThatMat
+             const bool inverted = opcode.EffectiveOpCode() == OpCode::Id::MADI;
+             const Source s1 = source(instr.mad.GetSrc1(inverted), 0);
+             const Source s2 = source(instr.mad.GetSrc2(inverted),
+-                                     inverted ? 0 : instr.mad.address_register_index);
++                                     inverted ? 0u : instr.mad.address_register_index.Value());
+             const Source s3 = source(instr.mad.GetSrc3(inverted),
+-                                     inverted ? instr.mad.address_register_index : 0);
++                                     inverted ? instr.mad.address_register_index.Value() : 0u);
+             const std::array<u32, 4> pick1 = {static_cast<u32>(swizzle.src1_selector_0.Value()),
+                                               static_cast<u32>(swizzle.src1_selector_1.Value()),
+                                               static_cast<u32>(swizzle.src1_selector_2.Value()),
+@@ -559,9 +559,9 @@ const ProgramAnalysis::UniformsThatMatter* ProgramAnalysis::FloatUniformsThatMat
+         const SwizzlePattern swizzle = {swizzles[instr.common.operand_desc_id]};
+         const bool inverted = (opcode.GetInfo().subtype & OpCode::Info::SrcInversed) != 0;
+         const Source s1 = source(instr.common.GetSrc1(inverted),
+-                                 inverted ? 0 : instr.common.address_register_index);
++                                 inverted ? 0u : instr.common.address_register_index.Value());
+         const Source s2 = source(instr.common.GetSrc2(inverted),
+-                                 inverted ? instr.common.address_register_index : 0);
++                                 inverted ? instr.common.address_register_index.Value() : 0u);
+         const std::array<u32, 4> pick1 = {static_cast<u32>(swizzle.src1_selector_0.Value()),
+                                           static_cast<u32>(swizzle.src1_selector_1.Value()),
+                                           static_cast<u32>(swizzle.src1_selector_2.Value()),
+diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
+index 690dbd4a1..92ff79e5f 100644
+--- a/src/video_core/renderer_vulkan/vk_instance.cpp
++++ b/src/video_core/renderer_vulkan/vk_instance.cpp
+@@ -425,21 +425,27 @@ void Instance::CreateAttribTable() {
+ }
+ 
+ bool Instance::CreateDevice() {
+-    const vk::StructureChain feature_chain = physical_device.getFeatures2<
+-        vk::PhysicalDeviceFeatures2, vk::PhysicalDevicePortabilitySubsetFeaturesKHR,
+-        vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT,
+-        vk::PhysicalDeviceTimelineSemaphoreFeaturesKHR,
+-        vk::PhysicalDeviceCustomBorderColorFeaturesEXT, vk::PhysicalDeviceIndexTypeUint8FeaturesEXT,
+-        vk::PhysicalDeviceRobustness2FeaturesEXT,
+-        vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT,
+-        vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT,
+-        vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
+-        vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT,
+-        vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
++    const vk::StructureChain feature_chain =
++        physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
++#ifdef VK_KHR_portability_subset
++                                     vk::PhysicalDevicePortabilitySubsetFeaturesKHR,
++#endif
++                                     vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT,
++                                     vk::PhysicalDeviceTimelineSemaphoreFeaturesKHR,
++                                     vk::PhysicalDeviceCustomBorderColorFeaturesEXT,
++                                     vk::PhysicalDeviceIndexTypeUint8FeaturesEXT,
++                                     vk::PhysicalDeviceRobustness2FeaturesEXT,
++                                     vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT,
++                                     vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT,
++                                     vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
++                                     vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT,
++                                     vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
+     const vk::StructureChain properties_chain =
+         physical_device
+             .getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceDriverProperties,
++#ifdef VK_KHR_portability_subset
+                             vk::PhysicalDevicePortabilitySubsetPropertiesKHR,
++#endif
+                             vk::PhysicalDeviceExternalMemoryHostPropertiesEXT,
+                             vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>();
+     const vk::PhysicalDeviceDriverProperties driver =
+@@ -539,7 +545,9 @@ bool Instance::CreateDevice() {
+     const bool has_timeline_semaphores =
+         add_extension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, is_qualcomm || is_turnip,
+                       "it is broken on Qualcomm drivers");
++#ifdef VK_KHR_portability_subset
+     const bool has_portability_subset = add_extension(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
++#endif
+     const bool has_extended_dynamic_state =
+         (without & 1) != 0
+             ? add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, true, left_out)
+@@ -650,7 +658,9 @@ bool Instance::CreateDevice() {
+ #endif
+             },
+         },
++#ifdef VK_KHR_portability_subset
+         vk::PhysicalDevicePortabilitySubsetFeaturesKHR{},
++#endif
+         vk::PhysicalDeviceTimelineSemaphoreFeaturesKHR{},
+         vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT{},
+         vk::PhysicalDeviceCustomBorderColorFeaturesEXT{},
+@@ -674,6 +684,8 @@ bool Instance::CreateDevice() {
+         device_chain.get<structName>().feature = false;                                            \
+     }
+ 
++    // Vulkan-Headers 1.4.370 dropped the beta VK_KHR_portability_subset (only MoltenVK has it)
++#ifdef VK_KHR_portability_subset
+     if (has_portability_subset) {
+         FEAT_SET(vk::PhysicalDevicePortabilitySubsetFeaturesKHR, triangleFans,
+                  triangle_fan_supported)
+@@ -684,6 +696,7 @@ bool Instance::CreateDevice() {
+     } else {
+         device_chain.unlink<vk::PhysicalDevicePortabilitySubsetFeaturesKHR>();
+     }
++#endif
+ 
+     if (has_timeline_semaphores) {
+         FEAT_SET(vk::PhysicalDeviceTimelineSemaphoreFeaturesKHR, timelineSemaphore,
+-- 
+2.34.1
+

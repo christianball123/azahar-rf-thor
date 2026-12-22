@@ -48,13 +48,13 @@ jobs:
           [[ "$tag" =~ ^[0-9a-f]{7,40}(-rc)?$ ]] || { echo "::error::Unexpected tag '$tag'"; exit 1; }
           sha=$(gh api "repos/$UPSTREAM_REPO/commits/$tag" -q .sha)
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          key=${sha:0:9}-$(cat /tmp/feral/patches/*.patch patches/* select-patches.sh | sha256sum | cut -c1-12)
+          key=${sha:0:9}-$(cat /tmp/feral/patches/*.patch patches/1*.patch patches/BASE select-patches.sh | sha256sum | cut -c1-12)
           body=$(gh release view --json body -q .body 2> /dev/null || true)
           last=$(sed -n 's/^Upstream: \([0-9a-f]\{40\}\).*/\1/p' <<< "$body" | head -1)
           build=true
           if [ "${{ inputs.force }}" = true ]; then echo "Forced"
           elif grep -qF "Key: $key" <<< "$body"; then echo "$tag is already published"; build=false
-          elif gh issue list --state all --limit 100 --json title -q '.[].title' | grep -F "($key)"; then
+          elif gh issue list --state all --limit 100 --json title,body -q '.[] | .title + " " + .body' | grep -qF "$key"; then
             echo "$tag already failed with these patches: see the issues"; build=false
           elif [ -n "$last" ] && [ "$last" != "$sha" ] &&
                [ "$(gh api "repos/$UPSTREAM_REPO/compare/$last...$sha" -q .status 2> /dev/null || true)" = behind ]; then
@@ -208,10 +208,19 @@ jobs:
     if: always() && needs.check.outputs.key != '' && (needs.check.outputs.unfit == 'true' || contains(needs.*.result, 'failure'))
     runs-on: ubuntu-latest
     steps:
+      # One issue (one email) per Azahar RF version; another failed try of it only edits the issue
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TITLE: Azahar RF ${{ needs.check.outputs.tag }} could not be built (${{ needs.check.outputs.key }})
+          TITLE: Azahar RF ${{ needs.check.outputs.tag }} could not be built
+          KEY: ${{ needs.check.outputs.key }}
         run: |
-          gh issue list --state all --limit 100 --json title -q '.[].title' | grep -xF "$TITLE" ||
-            gh issue create --title "$TITLE" --body "The last working version stays in use. Log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          line="- $KEY: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          n=$(gh issue list --state all --limit 100 --json number,title -q ".[] | select(.title == \"$TITLE\") | .number" | head -1)
+          if [ -n "$n" ]; then
+            gh issue edit "$n" --body "$(gh issue view "$n" --json body -q .body)
+          $line"
+          else
+            gh issue create --title "$TITLE" --body "The last working version stays in use. Tries:
+          $line"
+          fi

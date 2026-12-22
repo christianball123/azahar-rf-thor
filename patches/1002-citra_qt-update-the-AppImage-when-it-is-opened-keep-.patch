@@ -1,51 +1,53 @@
-From 289edc32f44017f00e7e6fce9b14361bf7aa5a46 Mon Sep 17 00:00:00 2001
+From 8432f09b82db51d02e986bb255924da8deb4fdd2 Mon Sep 17 00:00:00 2001
 From: christianball123 <christianball123@users.noreply.github.com>
-Date: Wed, 16 Dec 2026 17:21:29 -0500
-Subject: [PATCH] citra_qt: update the AppImage when it is opened
+Date: Tue, 22 Dec 2026 17:36:44 -0500
+Subject: [PATCH 1002/1002] citra_qt: update the AppImage when it is opened;
+ keep the mods chosen in the old Mods menu
 
 ---
  src/citra_qt/CMakeLists.txt  |   2 +
- src/citra_qt/citra_qt.cpp    |   4 +
- src/citra_qt/self_update.cpp | 366 +++++++++++++++++++++++++++++++++++
- src/citra_qt/self_update.h   |  20 ++
- 4 files changed, 392 insertions(+)
+ src/citra_qt/citra_qt.cpp    |   5 +
+ src/citra_qt/self_update.cpp | 399 +++++++++++++++++++++++++++++++++++
+ src/citra_qt/self_update.h   |  24 +++
+ 4 files changed, 430 insertions(+)
  create mode 100644 src/citra_qt/self_update.cpp
  create mode 100644 src/citra_qt/self_update.h
 
 diff --git a/src/citra_qt/CMakeLists.txt b/src/citra_qt/CMakeLists.txt
-index f29491d0b..7c65dcbc1 100644
+index bd79308da..72608ed19 100644
 --- a/src/citra_qt/CMakeLists.txt
 +++ b/src/citra_qt/CMakeLists.txt
-@@ -130,6 +130,8 @@ add_library(citra_qt STATIC EXCLUDE_FROM_ALL
-     game_list.cpp
-     game_mods.cpp
-     game_mods.h
+@@ -184,6 +184,8 @@ add_library(citra_qt STATIC EXCLUDE_FROM_ALL
+     user_data_migration.h
+     util/bundled_mods.cpp
+     util/bundled_mods.h
 +    self_update.cpp
 +    self_update.h
-     game_list.h
-     game_list_p.h
-     game_list_worker.cpp
+     util/clickable_label.cpp
+     util/clickable_label.h
+     util/graphics_device_info.cpp
 diff --git a/src/citra_qt/citra_qt.cpp b/src/citra_qt/citra_qt.cpp
-index 74cb62508..c47fd482d 100644
+index 3cb75fba6..8e348ff6b 100644
 --- a/src/citra_qt/citra_qt.cpp
 +++ b/src/citra_qt/citra_qt.cpp
-@@ -75,6 +75,7 @@
+@@ -91,6 +91,7 @@
+ #ifdef ENABLE_QT_UPDATE_CHECKER
+ #include "citra_qt/update_checker.h"
  #endif
- #include "citra_qt/game_list.h"
- #include "citra_qt/game_mods.h"
 +#include "citra_qt/self_update.h"
- #include "citra_qt/hotkeys.h"
- #include "citra_qt/loading_screen.h"
- #include "citra_qt/movie/movie_play_dialog.h"
-@@ -446,6 +447,7 @@ GMainWindow::GMainWindow(Core::System& system_)
+ #include "citra_qt/util/bundled_mods.h"
+ #include "citra_qt/util/clickable_label.h"
+ #include "citra_qt/util/graphics_device_info.h"
+@@ -567,6 +568,8 @@ GMainWindow::GMainWindow(Core::System& system_)
  #endif
  
-     GameMods::Install();
+     QtBundledMods::Install();
++    SelfUpdate::MoveOldModChoices();
 +    SelfUpdate::AddSwitch(ui->menu_Help);
  
-     play_time_manager = std::make_unique<PlayTime::PlayTimeManager>();
- 
-@@ -4983,6 +4985,8 @@ int LaunchQtFrontend(int argc, char* argv[]) {
+     if (!game_path.isEmpty()) {
+         BootGame(game_path);
+@@ -5052,6 +5055,8 @@ int LaunchQtFrontend(int argc, char* argv[]) {
      // generating shaders
      setlocale(LC_ALL, "C");
  
@@ -56,15 +58,16 @@ index 74cb62508..c47fd482d 100644
      // Register Qt image interface
 diff --git a/src/citra_qt/self_update.cpp b/src/citra_qt/self_update.cpp
 new file mode 100644
-index 000000000..0fb534e4f
+index 000000000..87756df0f
 --- /dev/null
 +++ b/src/citra_qt/self_update.cpp
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,399 @@
 +// Copyright Azahar Emulator Project
 +// Licensed under GPLv2 or any later version
 +// Refer to the license.txt file included.
 +
 +#include "citra_qt/self_update.h"
++#include "common/file_util.h"
 +
 +#if defined(__linux__) && !defined(ANDROID)
 +
@@ -90,6 +93,7 @@ index 000000000..0fb534e4f
 +#include <QProcessEnvironment>
 +#include <QProgressDialog>
 +#include <QRegularExpression>
++#include <QSettings>
 +#include <QStandardPaths>
 +#include <QTimer>
 +
@@ -386,6 +390,35 @@ index 000000000..0fb534e4f
 +    Restart(image);
 +}
 +
++void MoveOldModChoices() {
++    const QString config_dir =
++        QString::fromStdString(FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir));
++    const QString old_path = config_dir + QStringLiteral("mods.ini");
++    if (!QFile::exists(old_path)) {
++        return;
++    }
++    QSettings old_choices{old_path, QSettings::IniFormat};
++    for (const QString& title : old_choices.childGroups()) {
++        const QString mods = old_choices.value(title + QStringLiteral("/mods")).toString();
++        const bool wide = old_choices.value(title + QStringLiteral("/wide"), false).toBool();
++        QSettings game{config_dir + QStringLiteral("custom/") + title + QStringLiteral(".ini"),
++                       QSettings::IniFormat};
++        // What was chosen in the Mods tab since stays
++        if (!mods.isEmpty() && game.value(QStringLiteral("Renderer/fps_mod")).toString().isEmpty()) {
++            game.setValue(QStringLiteral("Renderer/fps_mod"), mods);
++            game.setValue(QStringLiteral("Renderer/fps_mod/default"), false);
++        }
++        if (wide && !game.contains(QStringLiteral("Layout/wide_top_screen/use_global"))) {
++            game.setValue(QStringLiteral("Layout/wide_top_screen/use_global"), false);
++            game.setValue(QStringLiteral("Layout/wide_top_screen"), true);
++            game.setValue(QStringLiteral("Layout/wide_top_screen/default"), false);
++        }
++        game.sync();
++    }
++    QFile::rename(old_path, old_path + QStringLiteral(".moved"));
++    Say(QStringLiteral("moved the earlier mod choices into each game's settings"));
++}
++
 +void AddSwitch(QMenu* menu) {
 +    if (ImagePath().isEmpty()) {
 +        return;
@@ -421,6 +454,8 @@ index 000000000..0fb534e4f
 +
 +void Run() {}
 +
++void MoveOldModChoices() {}
++
 +void AddSwitch(QMenu*) {}
 +
 +} // namespace SelfUpdate
@@ -428,10 +463,10 @@ index 000000000..0fb534e4f
 +#endif
 diff --git a/src/citra_qt/self_update.h b/src/citra_qt/self_update.h
 new file mode 100644
-index 000000000..397354282
+index 000000000..c3340c174
 --- /dev/null
 +++ b/src/citra_qt/self_update.h
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,24 @@
 +// Copyright Azahar Emulator Project
 +// Licensed under GPLv2 or any later version
 +// Refer to the license.txt file included.
@@ -447,6 +482,10 @@ index 000000000..397354282
 +/// in this process with the same arguments: it does not return then. In every other case, as when
 +/// there is no network, it returns and the program goes on as it is.
 +void Run();
++
++/// Puts the mods chosen in this build's earlier Mods menu (mods.ini) into each game's own settings,
++/// where the Mods tab of its properties keeps them now
++void MoveOldModChoices();
 +
 +/// Adds the switch for it to a menu
 +void AddSwitch(QMenu* menu);

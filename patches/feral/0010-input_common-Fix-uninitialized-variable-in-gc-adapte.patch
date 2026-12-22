@@ -1,0 +1,42 @@
+From c24438d2145bdc2e3c380f15ad94e0b8f0ce012a Mon Sep 17 00:00:00 2001
+From: PabloMK7 <hackyglitch2@gmail.com>
+Date: Tue, 8 Dec 2026 13:33:35 +0100
+Subject: input_common: Fix uninitialized variable in gc adapter (#2972)
+
+---
+ src/input_common/gcadapter/gc_adapter.h | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/input_common/gcadapter/gc_adapter.h b/src/input_common/gcadapter/gc_adapter.h
+index d7d18eaaa..27b33bf95 100644
+--- a/src/input_common/gcadapter/gc_adapter.h
++++ b/src/input_common/gcadapter/gc_adapter.h
+@@ -1,3 +1,7 @@
++// Copyright 2017-2026 Citra Emulator Project / Azahar Emulator Project
++// Licensed under GPLv3 or any later version
++// Refer to the LICENSE.txt file included.
++
+ // Copyright 2014 Dolphin Emulator Project
+ // Licensed under GPLv2+
+ // Refer to the license.txt file included.
+@@ -132,7 +136,7 @@ private:
+     // Release usb handles
+     void ClearLibusbHandle();
+ 
+-    libusb_device_handle* usb_adapter_handle = nullptr;
++    libusb_device_handle* usb_adapter_handle{};
+     std::array<GCController, 4> pads;
+     Common::SPSCQueue<GCPadStatus> pad_queue;
+ 
+@@ -142,7 +146,7 @@ private:
+     bool adapter_scan_thread_running;
+     bool restart_scan_thread;
+ 
+-    libusb_context* libusb_ctx;
++    libusb_context* libusb_ctx{};
+ 
+     u8 input_endpoint{0};
+     u8 output_endpoint{0};
+-- 
+2.34.1
+

@@ -1,0 +1,124 @@
+From 1637cec5b16bcea420f4b94e3a581fac1ca85a22 Mon Sep 17 00:00:00 2001
+From: christianball123 <christianball123@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:36:44 -0500
+Subject: [PATCH 1001/1002] Show every image of the 120 FPS mods on Linux and
+ in Game Mode
+
+---
+ src/citra_qt/citra_qt.cpp                      | 9 +++++++++
+ src/core/file_sys/bundled_mods.cpp             | 9 +++++++++
+ src/core/file_sys/bundled_mods.h               | 5 +++++
+ src/video_core/gpu.cpp                         | 6 ++++--
+ src/video_core/renderer_vulkan/vk_instance.cpp | 7 +++++++
+ 5 files changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/src/citra_qt/citra_qt.cpp b/src/citra_qt/citra_qt.cpp
+index 88c20573b..3cb75fba6 100644
+--- a/src/citra_qt/citra_qt.cpp
++++ b/src/citra_qt/citra_qt.cpp
+@@ -118,6 +118,7 @@
+ #include "core/file_sys/archive_extsavedata.h"
+ #include "core/file_sys/archive_source_sd_savedata.h"
+ #include "core/file_sys/bundled_mods.h"
++#include <QScreen>
+ #include "core/frontend/applets/default_applets.h"
+ #include "core/hle/service/am/am.h"
+ #include "core/hle/service/fs/archive.h"
+@@ -3976,6 +3977,14 @@ void GMainWindow::UpdateStatusBar() {
+         message_label->setText(QString::fromStdString(notice));
+     }
+ 
++    // How often the display refreshes, for the 120 FPS mods. Without vsync nothing waits for it, so
++    // every image can be handed over.
++    if (!Settings::values.use_vsync.GetValue()) {
++        FileSys::BundledMods::SetHostRefreshRate(1000.0);
++    } else if (const QScreen* screen = render_window ? render_window->screen() : nullptr) {
++        FileSys::BundledMods::SetHostRefreshRate(screen->refreshRate());
++    }
++
+     // Update movie status
+     const u64 current = movie.GetCurrentInputIndex();
+     const u64 total = movie.GetTotalInputCount();
+diff --git a/src/core/file_sys/bundled_mods.cpp b/src/core/file_sys/bundled_mods.cpp
+index 946ea4a93..3caf306f8 100644
+--- a/src/core/file_sys/bundled_mods.cpp
++++ b/src/core/file_sys/bundled_mods.cpp
+@@ -29,6 +29,7 @@ std::mutex mutex;
+ std::string root;
+ std::string notice;
+ std::atomic<u32> refresh_multiplier{1};
++std::atomic<double> host_refresh_rate{0.0};
+ 
+ /// Where in the extended header the .bss size is (left out of the header's check: the mod
+ /// raises it itself)
+@@ -518,6 +519,14 @@ u32 RefreshMultiplier() {
+     return refresh_multiplier.load(std::memory_order_relaxed);
+ }
+ 
++void SetHostRefreshRate(double hz) {
++    host_refresh_rate.store(hz, std::memory_order_relaxed);
++}
++
++double HostRefreshRate() {
++    return host_refresh_rate.load(std::memory_order_relaxed);
++}
++
+ void Cancel() {
+     std::scoped_lock lock{mutex};
+     refresh_multiplier.store(1, std::memory_order_relaxed);
+diff --git a/src/core/file_sys/bundled_mods.h b/src/core/file_sys/bundled_mods.h
+index 223ab9705..1dfded3c0 100644
+--- a/src/core/file_sys/bundled_mods.h
++++ b/src/core/file_sys/bundled_mods.h
+@@ -62,6 +62,11 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader, std::span<const u8> c
+ /// The emulated display's multiplier the mod in use wants (1: none)
+ u32 RefreshMultiplier();
+ 
++/// The host display's refresh rate in Hz as the frontend knows it, for where the graphics driver
++/// does not tell (0: not known)
++void SetHostRefreshRate(double hz);
++double HostRefreshRate();
++
+ /// Cancels the active built-in mod (e.g. if its code patch conflicted with an external mod)
+ void Cancel();
+ 
+diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
+index 9ee086be7..b8654e369 100644
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -2110,9 +2110,11 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
+     u32 present_every = multiplier;
+     if (multiplier > 1) {
+         const auto host = impl->renderer->DisplayRefreshPeriod();
+-        if (host.count() > 0) {
++        // (Desktop drivers do not tell the display's refresh period: the frontend does there)
++        const double host_hz = host.count() > 0 ? 1e9 / static_cast<double>(host.count())
++                                                : FileSys::BundledMods::HostRefreshRate();
++        if (host_hz > 0) {
+             const double emulated_hz = SCREEN_REFRESH_RATE * multiplier;
+-            const double host_hz = 1e9 / static_cast<double>(host.count());
+             present_every = std::clamp<u32>(static_cast<u32>(std::lround(emulated_hz / host_hz)), 1,
+                                             multiplier);
+         }
+diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
+index 0f9c1cf69..cb7bf5628 100644
+--- a/src/video_core/renderer_vulkan/vk_instance.cpp
++++ b/src/video_core/renderer_vulkan/vk_instance.cpp
+@@ -533,7 +533,14 @@ bool Instance::CreateDevice() {
+ #endif
+     image_format_list = add_extension(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+     separate_stencil_usage = add_extension(VK_EXT_SEPARATE_STENCIL_USAGE_EXTENSION_NAME);
++#ifdef ANDROID
+     display_timing = add_extension(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
++#else
++    // gamescope's layer has the extension, but says 60 Hz of a swapchain just made, whatever the
++    // display refreshes at: with a 120 FPS mod every other image was then left out. The frontend
++    // tells the rate instead (FileSys::BundledMods::HostRefreshRate).
++    display_timing = false;
++#endif
+     create_renderpass2 = add_extension(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+     depth_stencil_resolve = add_extension(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
+     shader_stencil_export =
+-- 
+2.43.0
+

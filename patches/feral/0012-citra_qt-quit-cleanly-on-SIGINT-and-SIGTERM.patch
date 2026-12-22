@@ -1,0 +1,143 @@
+From eae2a87db31f951662c2e46e4743f586f26664e3 Mon Sep 17 00:00:00 2001
+From: FeralAI <13342258+FeralAI@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:14:44 +0000
+Subject: citra_qt: quit cleanly on SIGINT and SIGTERM
+
+SIGINT and SIGTERM now close the main window as its close button does,
+without the close confirmation, so the game is shut down and settings
+are saved. Before, SDL's handlers took the signals and nothing acted on
+them, so a launcher or session asking Azahar to quit had to kill it.
+---
+ src/citra_qt/citra_qt.cpp | 66 ++++++++++++++++++++++++++++++++++++++-
+ src/citra_qt/citra_qt.h   |  3 ++
+ 2 files changed, 68 insertions(+), 1 deletion(-)
+
+diff --git a/src/citra_qt/citra_qt.cpp b/src/citra_qt/citra_qt.cpp
+index edea9a8ea..6a4726579 100644
+--- a/src/citra_qt/citra_qt.cpp
++++ b/src/citra_qt/citra_qt.cpp
+@@ -30,7 +30,12 @@
+ #include <shlobj.h>
+ #include <windows.h>
+ #else
++#include <cerrno>
++#include <csignal>
++#include <QSocketNotifier>
++#include <fcntl.h>
+ #include <getopt.h>
++#include <unistd.h>
+ #endif
+ #ifdef __unix__
+ #include <QVariant>
+@@ -4404,7 +4409,7 @@ void GMainWindow::OnMenuAboutCitra() {
+ }
+ 
+ bool GMainWindow::ConfirmClose() {
+-    if (!emu_thread || !UISettings::values.confirm_before_closing) {
++    if (!emu_thread || quit_requested || !UISettings::values.confirm_before_closing) {
+         return true;
+     }
+ 
+@@ -4851,6 +4856,56 @@ void GMainWindow::SetGamemodeEnabled(bool state) {
+ #undef main
+ #endif
+ 
++void GMainWindow::OnQuitRequested() {
++    if (quit_requested) {
++        return;
++    }
++    quit_requested = true;
++    // An open dialog's own event loop would keep Azahar running after the main window closes.
++    if (auto* modal = QApplication::activeModalWidget()) {
++        modal->close();
++    }
++    QTimer::singleShot(0, this, [this] { close(); });
++}
++
++#ifndef _WIN32
++static int quit_signal_pipe[2] = {-1, -1};
++
++static void OnQuitSignal(int) {
++    const int saved_errno = errno;
++    const char byte = 0;
++    [[maybe_unused]] const auto written = write(quit_signal_pipe[1], &byte, 1);
++    errno = saved_errno;
++}
++
++// Quit as the close button does when asked to by SIGINT or SIGTERM. The handler only writes to a
++// pipe; the main thread reads it and closes the window.
++static void CloseOnQuitSignals(GMainWindow& main_window) {
++    if (pipe(quit_signal_pipe) != 0) {
++        return;
++    }
++    for (const int fd : quit_signal_pipe) {
++        fcntl(fd, F_SETFD, FD_CLOEXEC);
++        fcntl(fd, F_SETFL, O_NONBLOCK);
++    }
++
++    auto* notifier = new QSocketNotifier(quit_signal_pipe[0], QSocketNotifier::Read, &main_window);
++    QObject::connect(notifier, &QSocketNotifier::activated, &main_window, [&main_window] {
++        char byte;
++        while (read(quit_signal_pipe[0], &byte, 1) > 0) {
++        }
++        main_window.OnQuitRequested();
++    });
++
++    struct sigaction action{};
++    action.sa_handler = OnQuitSignal;
++    sigemptyset(&action.sa_mask);
++    action.sa_flags = SA_RESTART;
++    sigaction(SIGINT, &action, nullptr);
++    sigaction(SIGTERM, &action, nullptr);
++}
++#endif
++
+ static Qt::HighDpiScaleFactorRoundingPolicy GetHighDpiRoundingPolicy() {
+ #ifdef _WIN32
+     // For Windows, we want to avoid scaling artifacts on fractional scaling ratios.
+@@ -5008,6 +5063,10 @@ int LaunchQtFrontend(int argc, char* argv[]) {
+ 
+     main_window.show();
+ 
++#ifndef _WIN32
++    CloseOnQuitSignals(main_window);
++#endif
++
+     QObject::connect(&app, &QGuiApplication::applicationStateChanged, &main_window,
+                      &GMainWindow::OnAppFocusStateChanged);
+ 
+@@ -5015,5 +5074,10 @@ int LaunchQtFrontend(int argc, char* argv[]) {
+     app.processEvents();
+ 
+     int result = app.exec();
++#ifndef _WIN32
++    // Let a signal end Azahar if tearing down hangs.
++    std::signal(SIGINT, SIG_DFL);
++    std::signal(SIGTERM, SIG_DFL);
++#endif
+     return result;
+ }
+diff --git a/src/citra_qt/citra_qt.h b/src/citra_qt/citra_qt.h
+index 57d66084a..10e49c705 100644
+--- a/src/citra_qt/citra_qt.h
++++ b/src/citra_qt/citra_qt.h
+@@ -152,6 +152,7 @@ public:
+ 
+ public slots:
+     void OnAppFocusStateChanged(Qt::ApplicationState state);
++    void OnQuitRequested();
+     void OnLoadComplete();
+ 
+ signals:
+@@ -420,6 +421,8 @@ private:
+ 
+     // Whether emulation is currently running in Citra.
+     bool emulation_running = false;
++    // Set when asked to quit without the close confirmation.
++    bool quit_requested = false;
+     std::unique_ptr<EmuThread> emu_thread;
+     // The title of the game currently running
+     QString game_title;
+-- 
+2.34.1
+

@@ -1,0 +1,1708 @@
+From 2a9b87bf8608598e34cc0ac0f1362de97a42579a Mon Sep 17 00:00:00 2001
+From: FeralAI <13342258+FeralAI@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:06:31 +0000
+Subject: citra_qt: add RF Android settings to Qt
+
+Settings the core supports but only Android could set:
+
+- Bottom screen resolution (bottom_resolution_factor), next to Internal
+  Resolution in Enhancements, for all games or one. Vulkan only, as on
+  Android.
+- Display options. Enhancements: Screen Upscaling (None, Light, Cubic,
+  SGSR 1, SGSR 1 Edge), Upscaling Sharpness, Upscale the bottom screen,
+  Supersampling. Layout: 16:9 top screen, and Aspect Ratio for single
+  screen layouts. All per game except the sharpness. Output Resolution is
+  left out: the renderer only uses it on Android. The aspect ratio and
+  16:9 top screen go back to the global settings when a game closes, and
+  a game's properties enable the Single Screen Layout group for the right
+  layout.
+- A Mods tab in a game's properties: the built-in frame-rate mods and
+  add-ons (now also in the desktop build, unpacked to the cache folder at
+  start) and external mod folders imported for the game, each turned on
+  or off. Kept in the game's own config file; a notice about a mod left
+  out at start is shown in the status bar.
+- Latency Mode in Graphics > Advanced, global only: Standard, or
+  Low-latency with Auto Frame Delay. Android's direct front-buffer mode
+  has no desktop equivalent; it shows as Low-latency and is kept if
+  Low-latency stays selected.
+---
+ src/citra_qt/CMakeLists.txt                   |  22 +
+ src/citra_qt/citra_qt.cpp                     |  15 +
+ src/citra_qt/configuration/config.cpp         |  26 ++
+ .../configuration/configure_enhancements.cpp  | 130 ++++++
+ .../configuration/configure_enhancements.h    |   6 +
+ .../configuration/configure_enhancements.ui   | 126 +++++
+ .../configuration/configure_graphics.cpp      |  12 +
+ .../configuration/configure_graphics.ui       |  45 ++
+ .../configuration/configure_layout.cpp        |  44 +-
+ src/citra_qt/configuration/configure_layout.h |   1 +
+ .../configuration/configure_layout.ui         |  72 +++
+ src/citra_qt/configuration/configure_mods.cpp | 432 ++++++++++++++++++
+ src/citra_qt/configuration/configure_mods.h   |  53 +++
+ .../configuration/configure_per_game.cpp      |  10 +
+ .../configuration/configure_per_game.h        |   2 +
+ src/citra_qt/util/bundled_mods.cpp            | 152 ++++++
+ src/citra_qt/util/bundled_mods.h              |  43 ++
+ src/common/settings.cpp                       |   2 +
+ 18 files changed, 1186 insertions(+), 7 deletions(-)
+ create mode 100644 src/citra_qt/configuration/configure_mods.cpp
+ create mode 100644 src/citra_qt/configuration/configure_mods.h
+ create mode 100644 src/citra_qt/util/bundled_mods.cpp
+ create mode 100644 src/citra_qt/util/bundled_mods.h
+
+diff --git a/src/citra_qt/CMakeLists.txt b/src/citra_qt/CMakeLists.txt
+index 031438867..bd79308da 100644
+--- a/src/citra_qt/CMakeLists.txt
++++ b/src/citra_qt/CMakeLists.txt
+@@ -72,6 +72,8 @@ add_library(citra_qt STATIC EXCLUDE_FROM_ALL
+     configuration/configure_motion_touch.cpp
+     configuration/configure_motion_touch.h
+     configuration/configure_motion_touch.ui
++    configuration/configure_mods.cpp
++    configuration/configure_mods.h
+     configuration/configure_per_game.cpp
+     configuration/configure_per_game.h
+     configuration/configure_per_game.ui
+@@ -180,6 +182,8 @@ add_library(citra_qt STATIC EXCLUDE_FROM_ALL
+     uisettings.h
+     user_data_migration.cpp
+     user_data_migration.h
++    util/bundled_mods.cpp
++    util/bundled_mods.h
+     util/clickable_label.cpp
+     util/clickable_label.h
+     util/graphics_device_info.cpp
+@@ -282,8 +286,26 @@ else()
+     set(LANGUAGES)
+ endif()
+ 
++# The app's built-in mods, the same files as Android's (see util/bundled_mods.h)
++set(BUNDLED_MODS_DIR ${PROJECT_SOURCE_DIR}/src/android/app/src/main/assets/bundled_mods)
++file(GLOB_RECURSE BUNDLED_MODS_FILES CONFIGURE_DEPENDS RELATIVE ${BUNDLED_MODS_DIR}
++     ${BUNDLED_MODS_DIR}/*)
++set(BUNDLED_MODS_QRC_TEXT "<RCC><qresource prefix=\"/\">\n")
++foreach (MOD_FILE ${BUNDLED_MODS_FILES})
++    set(MOD_ENTRY "<file alias=\"bundled_mods/${MOD_FILE}\">${BUNDLED_MODS_DIR}/${MOD_FILE}</file>")
++    string(REPLACE "&" "&amp;" MOD_ENTRY "${MOD_ENTRY}")
++    string(APPEND BUNDLED_MODS_QRC_TEXT "${MOD_ENTRY}\n")
++endforeach()
++string(APPEND BUNDLED_MODS_QRC_TEXT "</qresource></RCC>\n")
++set(BUNDLED_MODS_QRC ${CMAKE_CURRENT_BINARY_DIR}/bundled_mods.qrc)
++# (Copied over only where it changed, so that the resources are not built again at every configure)
++file(WRITE ${BUNDLED_MODS_QRC}.in "${BUNDLED_MODS_QRC_TEXT}")
++configure_file(${BUNDLED_MODS_QRC}.in ${BUNDLED_MODS_QRC} COPYONLY)
++qt_add_resources(BUNDLED_MODS ${BUNDLED_MODS_QRC})
++
+ target_sources(citra_qt
+     PRIVATE
++        ${BUNDLED_MODS}
+         ${COMPAT_LIST}
+         ${ICONS}
+         ${LANGUAGES}
+diff --git a/src/citra_qt/citra_qt.cpp b/src/citra_qt/citra_qt.cpp
+index c50cf9446..7cb17a224 100644
+--- a/src/citra_qt/citra_qt.cpp
++++ b/src/citra_qt/citra_qt.cpp
+@@ -86,6 +86,7 @@
+ #ifdef ENABLE_QT_UPDATE_CHECKER
+ #include "citra_qt/update_checker.h"
+ #endif
++#include "citra_qt/util/bundled_mods.h"
+ #include "citra_qt/util/clickable_label.h"
+ #include "citra_qt/util/graphics_device_info.h"
+ #include "citra_qt/util/util.h"
+@@ -111,6 +112,7 @@
+ #include "core/dumping/backend.h"
+ #include "core/file_sys/archive_extsavedata.h"
+ #include "core/file_sys/archive_source_sd_savedata.h"
++#include "core/file_sys/bundled_mods.h"
+ #include "core/frontend/applets/default_applets.h"
+ #include "core/hle/service/am/am.h"
+ #include "core/hle/service/fs/archive.h"
+@@ -558,6 +560,8 @@ GMainWindow::GMainWindow(Core::System& system_)
+     physical_devices = GetVulkanPhysicalDevices();
+ #endif
+ 
++    QtBundledMods::Install();
++
+     if (!game_path.isEmpty()) {
+         BootGame(game_path);
+     }
+@@ -1695,6 +1699,9 @@ void GMainWindow::BootGame(const QString& filename) {
+         const std::string config_file_name =
+             title_id == 0 ? name : fmt::format("{:016X}", title_id);
+         LOG_INFO(Frontend, "Loading per application config file for title {}", config_file_name);
++        // Mods are per-game settings, so clear them before reading the game's file
++        Settings::values.fps_mod = "";
++        Settings::values.external_mods = "";
+         QtConfig per_game_config(config_file_name, QtConfig::ConfigType::PerGameConfig);
+     }
+ 
+@@ -3957,6 +3964,13 @@ void GMainWindow::UpdateStatusBar() {
+         return;
+     }
+ 
++    // Show why a chosen mod was skipped at boot or state load, unless the label is in use
++    // for a movie
++    if (const std::string notice = FileSys::BundledMods::TakeNotice();
++        !notice.empty() && !message_label_used_for_movie) {
++        message_label->setText(QString::fromStdString(notice));
++    }
++
+     // Update movie status
+     const u64 current = movie.GetCurrentInputIndex();
+     const u64 total = movie.GetTotalInputCount();
+@@ -4965,6 +4979,7 @@ int LaunchQtFrontend(int argc, char* argv[]) {
+     Q_INIT_RESOURCE(theme_default);
+     Q_INIT_RESOURCE(theme_qdarkstyle);
+     Q_INIT_RESOURCE(theme_qdarkstyle_midnight_blue);
++    Q_INIT_RESOURCE(bundled_mods);
+ #ifdef ENABLE_QT_TRANSLATION
+     Q_INIT_RESOURCE(languages);
+ #endif
+diff --git a/src/citra_qt/configuration/config.cpp b/src/citra_qt/configuration/config.cpp
+index ae8929bd2..3f88a25b9 100644
+--- a/src/citra_qt/configuration/config.cpp
++++ b/src/citra_qt/configuration/config.cpp
+@@ -554,10 +554,16 @@ void QtConfig::ReadLayoutValues() {
+     ReadGlobalSetting(Settings::values.swap_eyes_3d);
+     ReadGlobalSetting(Settings::values.render_3d_which_display);
+     ReadGlobalSetting(Settings::values.filter_mode);
++    ReadGlobalSetting(Settings::values.screen_upscaling);
++    ReadGlobalSetting(Settings::values.screen_upscaling_sharpness);
++    ReadGlobalSetting(Settings::values.screen_upscaling_bottom);
++    ReadGlobalSetting(Settings::values.screen_supersampling);
+     ReadGlobalSetting(Settings::values.pp_shader_name);
+     ReadGlobalSetting(Settings::values.anaglyph_shader_name);
+     ReadGlobalSetting(Settings::values.shader_preset);
+     ReadGlobalSetting(Settings::values.layout_option);
++    ReadGlobalSetting(Settings::values.wide_top_screen);
++    ReadGlobalSetting(Settings::values.aspect_ratio);
+     ReadGlobalSetting(Settings::values.swap_screen);
+     ReadGlobalSetting(Settings::values.upright_screen);
+     ReadGlobalSetting(Settings::values.large_screen_proportion);
+@@ -736,6 +742,15 @@ void QtConfig::ReadRendererValues() {
+     ReadGlobalSetting(Settings::values.use_skip_duplicate_frames);
+     ReadGlobalSetting(Settings::values.use_display_refresh_rate_detection);
+     ReadGlobalSetting(Settings::values.resolution_factor);
++    ReadGlobalSetting(Settings::values.bottom_resolution_factor);
++    // Per-game only; the game's Mods tab writes them
++    if (global) {
++        Settings::values.fps_mod = "";
++        Settings::values.external_mods = "";
++    } else {
++        ReadBasicSetting(Settings::values.fps_mod);
++        ReadBasicSetting(Settings::values.external_mods);
++    }
+     ReadGlobalSetting(Settings::values.dynamic_resolution);
+     ReadGlobalSetting(Settings::values.antialiasing);
+     ReadGlobalSetting(Settings::values.use_integer_scaling);
+@@ -1157,10 +1172,16 @@ void QtConfig::SaveLayoutValues() {
+     WriteGlobalSetting(Settings::values.swap_eyes_3d);
+     WriteGlobalSetting(Settings::values.render_3d_which_display);
+     WriteGlobalSetting(Settings::values.filter_mode);
++    WriteGlobalSetting(Settings::values.screen_upscaling);
++    WriteGlobalSetting(Settings::values.screen_upscaling_sharpness);
++    WriteGlobalSetting(Settings::values.screen_upscaling_bottom);
++    WriteGlobalSetting(Settings::values.screen_supersampling);
+     WriteGlobalSetting(Settings::values.pp_shader_name);
+     WriteGlobalSetting(Settings::values.anaglyph_shader_name);
+     WriteGlobalSetting(Settings::values.shader_preset);
+     WriteGlobalSetting(Settings::values.layout_option);
++    WriteGlobalSetting(Settings::values.wide_top_screen);
++    WriteGlobalSetting(Settings::values.aspect_ratio);
+     WriteGlobalSetting(Settings::values.swap_screen);
+     WriteGlobalSetting(Settings::values.upright_screen);
+     WriteGlobalSetting(Settings::values.large_screen_proportion);
+@@ -1300,6 +1321,11 @@ void QtConfig::SaveRendererValues() {
+     WriteGlobalSetting(Settings::values.use_skip_duplicate_frames);
+     WriteGlobalSetting(Settings::values.use_display_refresh_rate_detection);
+     WriteGlobalSetting(Settings::values.resolution_factor);
++    WriteGlobalSetting(Settings::values.bottom_resolution_factor);
++    if (!global) {
++        WriteBasicSetting(Settings::values.fps_mod);
++        WriteBasicSetting(Settings::values.external_mods);
++    }
+     WriteGlobalSetting(Settings::values.dynamic_resolution);
+     WriteGlobalSetting(Settings::values.antialiasing);
+     WriteGlobalSetting(Settings::values.use_integer_scaling);
+diff --git a/src/citra_qt/configuration/configure_enhancements.cpp b/src/citra_qt/configuration/configure_enhancements.cpp
+index cd230255f..29646ec1d 100644
+--- a/src/citra_qt/configuration/configure_enhancements.cpp
++++ b/src/citra_qt/configuration/configure_enhancements.cpp
+@@ -2,6 +2,8 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <algorithm>
++#include <array>
+ #include <QColorDialog>
+ #include <QListView>
+ #include "citra_qt/configuration/configuration_shared.h"
+@@ -28,6 +30,24 @@ int IndexOfResolutionFactor(float factor) {
+                : static_cast<int>(Common::ResolutionScale::Closest(factor).Steps() - STEPS) + 1;
+ }
+ 
++// Screen upscalers in list order, sorted by cost
++constexpr std::array SCREEN_UPSCALERS{
++    Settings::ScreenUpscaling::Filter,    Settings::ScreenUpscaling::Light,
++    Settings::ScreenUpscaling::Cubic,     Settings::ScreenUpscaling::SGSR1,
++    Settings::ScreenUpscaling::SGSR1Edge,
++};
++
++Settings::ScreenUpscaling ScreenUpscalingAt(int index) {
++    return index >= 0 && index < static_cast<int>(SCREEN_UPSCALERS.size())
++               ? SCREEN_UPSCALERS[index]
++               : Settings::ScreenUpscaling::Filter;
++}
++
++int IndexOfScreenUpscaling(Settings::ScreenUpscaling upscaling) {
++    const auto it = std::find(SCREEN_UPSCALERS.begin(), SCREEN_UPSCALERS.end(), upscaling);
++    return it != SCREEN_UPSCALERS.end() ? static_cast<int>(it - SCREEN_UPSCALERS.begin()) : 0;
++}
++
+ } // Anonymous namespace
+ 
+ ConfigureEnhancements::ConfigureEnhancements(QWidget* parent)
+@@ -35,6 +55,11 @@ ConfigureEnhancements::ConfigureEnhancements(QWidget* parent)
+     ui->setupUi(this);
+     for (int index = 0; index < NUM_RESOLUTION_FACTORS; index++) {
+         ui->resolution_factor_combobox->addItem(ResolutionName(index));
++        // The bottom list matches, with the top screen's resolution in place of the window size
++        ui->bottom_resolution_factor_combobox->addItem(BottomResolutionName(index));
++    }
++    for (int index = 0; index < static_cast<int>(SCREEN_UPSCALERS.size()); index++) {
++        ui->screen_upscaling_combobox->addItem(ScreenUpscalingName(index));
+     }
+ 
+     SetupPerGameUI();
+@@ -43,6 +68,16 @@ ConfigureEnhancements::ConfigureEnhancements(QWidget* parent)
+     const auto graphics_api = Settings::GetWorkingGraphicsAPI();
+     const bool hardware_graphics = graphics_api != Settings::GraphicsAPI::Software;
+     ui->resolution_factor_combobox->setEnabled(hardware_graphics);
++    // A separate bottom screen resolution needs Vulkan
++    ui->bottom_resolution_factor_combobox->setEnabled(graphics_api ==
++                                                      Settings::GraphicsAPI::Vulkan);
++    // So do the screen upscalers and supersampling
++    const bool vulkan = graphics_api == Settings::GraphicsAPI::Vulkan;
++    ui->widget_screen_upscaling->setEnabled(vulkan && ui->widget_screen_upscaling->isEnabled());
++    ui->widget_upscaling_sharpness->setEnabled(vulkan &&
++                                               ui->widget_upscaling_sharpness->isEnabled());
++    ui->toggle_upscaling_bottom->setEnabled(vulkan && ui->toggle_upscaling_bottom->isEnabled());
++    ui->toggle_supersampling->setEnabled(vulkan && ui->toggle_supersampling->isEnabled());
+     ui->antialiasing_combobox->setEnabled(hardware_graphics);
+ 
+     // TODO(wunk): MSAA requires GPU capabilities to be understood at config-time before the backend
+@@ -83,19 +118,36 @@ void ConfigureEnhancements::SetConfiguration() {
+                 ? ConfigurationShared::USE_GLOBAL_INDEX
+                 : IndexOfResolutionFactor(resolution_factor.GetValue()) +
+                       ConfigurationShared::USE_GLOBAL_OFFSET);
++        const auto& bottom_resolution_factor = Settings::values.bottom_resolution_factor;
++        ui->bottom_resolution_factor_combobox->setCurrentIndex(
++            bottom_resolution_factor.UsingGlobal()
++                ? ConfigurationShared::USE_GLOBAL_INDEX
++                : IndexOfResolutionFactor(bottom_resolution_factor.GetValue()) +
++                      ConfigurationShared::USE_GLOBAL_OFFSET);
+         ConfigurationShared::SetPerGameSetting(ui->antialiasing_combobox,
+                                                &Settings::values.antialiasing);
+         ConfigurationShared::SetPerGameSetting(ui->texture_filter_combobox,
+                                                &Settings::values.texture_filter);
+         ConfigurationShared::SetHighlight(ui->widget_texture_filter,
+                                           !Settings::values.texture_filter.UsingGlobal());
++        const auto& screen_upscaling = Settings::values.screen_upscaling;
++        ui->screen_upscaling_combobox->setCurrentIndex(
++            screen_upscaling.UsingGlobal() ? ConfigurationShared::USE_GLOBAL_INDEX
++                                           : IndexOfScreenUpscaling(screen_upscaling.GetValue()) +
++                                                 ConfigurationShared::USE_GLOBAL_OFFSET);
++        ConfigurationShared::SetHighlight(ui->widget_screen_upscaling,
++                                          !screen_upscaling.UsingGlobal());
+     } else {
+         ui->resolution_factor_combobox->setCurrentIndex(
+             IndexOfResolutionFactor(Settings::values.resolution_factor.GetValue()));
++        ui->bottom_resolution_factor_combobox->setCurrentIndex(
++            IndexOfResolutionFactor(Settings::values.bottom_resolution_factor.GetValue()));
+         ui->antialiasing_combobox->setCurrentIndex(
+             static_cast<int>(Settings::values.antialiasing.GetValue()));
+         ui->texture_filter_combobox->setCurrentIndex(
+             static_cast<int>(Settings::values.texture_filter.GetValue()));
++        ui->screen_upscaling_combobox->setCurrentIndex(
++            IndexOfScreenUpscaling(Settings::values.screen_upscaling.GetValue()));
+     }
+ 
+     ui->render_3d_combobox->setCurrentIndex(
+@@ -106,6 +158,10 @@ void ConfigureEnhancements::SetConfiguration() {
+         static_cast<int>(Settings::values.mono_render_option.GetValue()));
+     updateShaders(Settings::values.render_3d.GetValue());
+     ui->toggle_linear_filter->setChecked(Settings::values.filter_mode.GetValue());
++    ui->upscaling_sharpness->setValue(
++        static_cast<int>(Settings::values.screen_upscaling_sharpness.GetValue()));
++    ui->toggle_upscaling_bottom->setChecked(Settings::values.screen_upscaling_bottom.GetValue());
++    ui->toggle_supersampling->setChecked(Settings::values.screen_supersampling.GetValue());
+     ui->use_integer_scaling->setChecked(Settings::values.use_integer_scaling.GetValue());
+     ui->toggle_dump_textures->setChecked(Settings::values.dump_textures.GetValue());
+     ui->toggle_custom_textures->setChecked(Settings::values.custom_textures.GetValue());
+@@ -156,6 +212,33 @@ QString ConfigureEnhancements::ResolutionName(int index) const {
+     return tr("%1x Native (%2x%3)").arg(factor).arg(400.f * factor).arg(240.f * factor);
+ }
+ 
++QString ConfigureEnhancements::ScreenUpscalingName(int index) const {
++    switch (ScreenUpscalingAt(index)) {
++    case Settings::ScreenUpscaling::Light:
++        return tr("Light");
++    case Settings::ScreenUpscaling::Cubic:
++        return tr("Cubic");
++    case Settings::ScreenUpscaling::SGSR1:
++        return QStringLiteral("SGSR 1");
++    case Settings::ScreenUpscaling::SGSR1Edge:
++        return QStringLiteral("SGSR 1 Edge");
++    case Settings::ScreenUpscaling::Filter:
++        break;
++    }
++    return tr("None");
++}
++
++QString ConfigureEnhancements::BottomResolutionName(int index) const {
++    const float factor = ResolutionFactorAt(index);
++    if (factor == 0.f) {
++        return tr("Same as Top Screen");
++    }
++    if (factor == 1.f) {
++        return tr("Native (320x240)");
++    }
++    return tr("%1x Native (%2x%3)").arg(factor).arg(320.f * factor).arg(240.f * factor);
++}
++
+ void ConfigureEnhancements::RetranslateUI() {
+     ui->retranslateUi(this);
+     auto* const combobox = ui->resolution_factor_combobox;
+@@ -163,11 +246,25 @@ void ConfigureEnhancements::RetranslateUI() {
+     for (int index = 0; index < NUM_RESOLUTION_FACTORS; index++) {
+         combobox->setItemText(first + index, ResolutionName(index));
+     }
++    auto* const bottom_combobox = ui->bottom_resolution_factor_combobox;
++    const int bottom_first = bottom_combobox->count() - NUM_RESOLUTION_FACTORS;
++    for (int index = 0; index < NUM_RESOLUTION_FACTORS; index++) {
++        bottom_combobox->setItemText(bottom_first + index, BottomResolutionName(index));
++    }
++    auto* const upscaling_combobox = ui->screen_upscaling_combobox;
++    const int upscaling = static_cast<int>(SCREEN_UPSCALERS.size());
++    const int upscaling_first = upscaling_combobox->count() - upscaling;
++    for (int index = 0; index < upscaling; index++) {
++        upscaling_combobox->setItemText(upscaling_first + index, ScreenUpscalingName(index));
++    }
+ }
+ 
+ void ConfigureEnhancements::ApplyConfiguration() {
+     ConfigurationShared::ApplyPerGameSetting(&Settings::values.resolution_factor,
+                                              ui->resolution_factor_combobox, ResolutionFactorAt);
++    ConfigurationShared::ApplyPerGameSetting(&Settings::values.bottom_resolution_factor,
++                                             ui->bottom_resolution_factor_combobox,
++                                             ResolutionFactorAt);
+     ConfigurationShared::ApplyPerGameSetting(&Settings::values.antialiasing,
+                                              ui->antialiasing_combobox);
+     Settings::values.render_3d =
+@@ -187,6 +284,18 @@ void ConfigureEnhancements::ApplyConfiguration() {
+ 
+     ConfigurationShared::ApplyPerGameSetting(&Settings::values.filter_mode,
+                                              ui->toggle_linear_filter, linear_filter);
++    ConfigurationShared::ApplyPerGameSetting(&Settings::values.screen_upscaling,
++                                             ui->screen_upscaling_combobox, ScreenUpscalingAt);
++    if (Settings::IsConfiguringGlobal() &&
++        Settings::values.screen_upscaling_sharpness.UsingGlobal()) {
++        // Global only: a spin box has no "use global" state
++        Settings::values.screen_upscaling_sharpness.SetValue(
++            static_cast<u32>(ui->upscaling_sharpness->value()));
++    }
++    ConfigurationShared::ApplyPerGameSetting(&Settings::values.screen_upscaling_bottom,
++                                             ui->toggle_upscaling_bottom, upscaling_bottom);
++    ConfigurationShared::ApplyPerGameSetting(&Settings::values.screen_supersampling,
++                                             ui->toggle_supersampling, supersampling);
+     ConfigurationShared::ApplyPerGameSetting(&Settings::values.use_integer_scaling,
+                                              ui->use_integer_scaling, use_integer_scaling);
+     ConfigurationShared::ApplyPerGameSetting(&Settings::values.texture_filter,
+@@ -208,9 +317,17 @@ void ConfigureEnhancements::SetupPerGameUI() {
+     // Block the global settings if a game is currently running that overrides them
+     if (Settings::IsConfiguringGlobal()) {
+         ui->widget_resolution->setEnabled(Settings::values.resolution_factor.UsingGlobal());
++        ui->widget_bottom_resolution->setEnabled(
++            Settings::values.bottom_resolution_factor.UsingGlobal());
+         ui->widget_antialiasing->setEnabled(Settings::values.antialiasing.UsingGlobal());
+         ui->widget_texture_filter->setEnabled(Settings::values.texture_filter.UsingGlobal());
+         ui->toggle_linear_filter->setEnabled(Settings::values.filter_mode.UsingGlobal());
++        ui->widget_screen_upscaling->setEnabled(Settings::values.screen_upscaling.UsingGlobal());
++        ui->widget_upscaling_sharpness->setEnabled(
++            Settings::values.screen_upscaling_sharpness.UsingGlobal());
++        ui->toggle_upscaling_bottom->setEnabled(
++            Settings::values.screen_upscaling_bottom.UsingGlobal());
++        ui->toggle_supersampling->setEnabled(Settings::values.screen_supersampling.UsingGlobal());
+         ui->use_integer_scaling->setEnabled(Settings::values.use_integer_scaling.UsingGlobal());
+         ui->toggle_dump_textures->setEnabled(Settings::values.dump_textures.UsingGlobal());
+         ui->toggle_custom_textures->setEnabled(Settings::values.custom_textures.UsingGlobal());
+@@ -227,9 +344,14 @@ void ConfigureEnhancements::SetupPerGameUI() {
+     ui->mono_rendering_eye->setEnabled(false);
+ 
+     ui->widget_shader->setVisible(false);
++    ui->widget_upscaling_sharpness->setEnabled(false);
+ 
+     ConfigurationShared::SetColoredTristate(ui->toggle_linear_filter, Settings::values.filter_mode,
+                                             linear_filter);
++    ConfigurationShared::SetColoredTristate(
++        ui->toggle_upscaling_bottom, Settings::values.screen_upscaling_bottom, upscaling_bottom);
++    ConfigurationShared::SetColoredTristate(ui->toggle_supersampling,
++                                            Settings::values.screen_supersampling, supersampling);
+     ConfigurationShared::SetColoredTristate(
+         ui->use_integer_scaling, Settings::values.use_integer_scaling, use_integer_scaling);
+     ConfigurationShared::SetColoredTristate(ui->toggle_dump_textures,
+@@ -249,6 +371,14 @@ void ConfigureEnhancements::SetupPerGameUI() {
+         ui->resolution_factor_combobox, ui->widget_resolution,
+         IndexOfResolutionFactor(Settings::values.resolution_factor.GetValue(true)));
+ 
++    ConfigurationShared::SetColoredComboBox(
++        ui->bottom_resolution_factor_combobox, ui->widget_bottom_resolution,
++        IndexOfResolutionFactor(Settings::values.bottom_resolution_factor.GetValue(true)));
++
++    ConfigurationShared::SetColoredComboBox(
++        ui->screen_upscaling_combobox, ui->widget_screen_upscaling,
++        IndexOfScreenUpscaling(Settings::values.screen_upscaling.GetValue(true)));
++
+     ConfigurationShared::SetColoredComboBox(
+         ui->antialiasing_combobox, ui->widget_antialiasing,
+         static_cast<int>(Settings::values.antialiasing.GetValue(true)));
+diff --git a/src/citra_qt/configuration/configure_enhancements.h b/src/citra_qt/configuration/configure_enhancements.h
+index 5b56562a4..66bb248b2 100644
+--- a/src/citra_qt/configuration/configure_enhancements.h
++++ b/src/citra_qt/configuration/configure_enhancements.h
+@@ -38,6 +38,10 @@ private:
+     void updateTextureFilter(int index);
+     /// What the resolution factor at that place of the list is called
+     QString ResolutionName(int index) const;
++    /// Display name of the bottom screen resolution at this list index
++    QString BottomResolutionName(int index) const;
++    /// Display name of the screen upscaler at this list index
++    QString ScreenUpscalingName(int index) const;
+ 
+     std::unique_ptr<Ui::ConfigureEnhancements> ui;
+     ConfigurationShared::CheckState linear_filter;
+@@ -47,5 +51,7 @@ private:
+     ConfigurationShared::CheckState preload_textures;
+     ConfigurationShared::CheckState async_custom_loading;
+     ConfigurationShared::CheckState disable_right_eye_render;
++    ConfigurationShared::CheckState upscaling_bottom;
++    ConfigurationShared::CheckState supersampling;
+     QColor bg_color;
+ };
+diff --git a/src/citra_qt/configuration/configure_enhancements.ui b/src/citra_qt/configuration/configure_enhancements.ui
+index 3f76906bb..2b74152b6 100644
+--- a/src/citra_qt/configuration/configure_enhancements.ui
++++ b/src/citra_qt/configuration/configure_enhancements.ui
+@@ -51,6 +51,37 @@
+         </layout>
+        </widget>
+       </item>
++      <item>
++       <widget class="QWidget" name="widget_bottom_resolution" native="true">
++        <property name="toolTip">
++         <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;Renders the bottom screen at its own resolution. A lower one saves GPU time where the bottom screen is shown smaller, as on a second display. Vulkan only.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
++        </property>
++        <layout class="QHBoxLayout" name="horizontalLayout_bottom_resolution">
++         <property name="leftMargin">
++          <number>0</number>
++         </property>
++         <property name="topMargin">
++          <number>0</number>
++         </property>
++         <property name="rightMargin">
++          <number>0</number>
++         </property>
++         <property name="bottomMargin">
++          <number>0</number>
++         </property>
++         <item>
++          <widget class="QLabel" name="bottom_resolution_label">
++           <property name="text">
++            <string>Bottom Screen Resolution</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QComboBox" name="bottom_resolution_factor_combobox"/>
++         </item>
++        </layout>
++       </widget>
++      </item>
+       <item>
+        <widget class="QWidget" name="widget_antialiasing" native="true">
+         <layout class="QHBoxLayout" name="horizontalLayout">
+@@ -122,6 +153,101 @@
+         </property>
+        </widget>
+       </item>
++      <item>
++       <widget class="QWidget" name="widget_screen_upscaling" native="true">
++        <property name="toolTip">
++         <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;How the screens are brought to the size they are shown in, when the internal resolution is lower. Light costs the least, then Cubic, then SGSR (Snapdragon Game Super Resolution). With None it is left to Linear Filtering. Vulkan only.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
++        </property>
++        <layout class="QHBoxLayout" name="horizontalLayout_screen_upscaling">
++         <property name="leftMargin">
++          <number>0</number>
++         </property>
++         <property name="topMargin">
++          <number>0</number>
++         </property>
++         <property name="rightMargin">
++          <number>0</number>
++         </property>
++         <property name="bottomMargin">
++          <number>0</number>
++         </property>
++         <item>
++          <widget class="QLabel" name="screen_upscaling_label">
++           <property name="text">
++            <string>Screen Upscaling</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QComboBox" name="screen_upscaling_combobox"/>
++         </item>
++        </layout>
++       </widget>
++      </item>
++      <item>
++       <widget class="QWidget" name="widget_upscaling_sharpness" native="true">
++        <property name="toolTip">
++         <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;How much the upscaler sharpens the picture. Below 100% it makes it softer.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
++        </property>
++        <layout class="QHBoxLayout" name="horizontalLayout_upscaling_sharpness">
++         <property name="leftMargin">
++          <number>0</number>
++         </property>
++         <property name="topMargin">
++          <number>0</number>
++         </property>
++         <property name="rightMargin">
++          <number>0</number>
++         </property>
++         <property name="bottomMargin">
++          <number>0</number>
++         </property>
++         <item>
++          <widget class="QLabel" name="upscaling_sharpness_label">
++           <property name="text">
++            <string>Upscaling Sharpness</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QSpinBox" name="upscaling_sharpness">
++           <property name="suffix">
++            <string>%</string>
++           </property>
++           <property name="minimum">
++            <number>0</number>
++           </property>
++           <property name="maximum">
++            <number>200</number>
++           </property>
++           <property name="singleStep">
++            <number>5</number>
++           </property>
++          </widget>
++         </item>
++        </layout>
++       </widget>
++      </item>
++      <item>
++       <widget class="QCheckBox" name="toggle_upscaling_bottom">
++        <property name="text">
++         <string>Upscale the bottom screen</string>
++        </property>
++        <property name="toolTip">
++         <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;Has the bottom screen upscaled as well, and not only the top screen.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
++        </property>
++       </widget>
++      </item>
++      <item>
++       <widget class="QCheckBox" name="toggle_supersampling">
++        <property name="text">
++         <string>Supersampling</string>
++        </property>
++        <property name="toolTip">
++         <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;With an internal resolution above the display's, every pixel of the display is the average of all the rendered pixels it covers, which smooths edges and fine detail. Off, the picture is only filtered down to the display. Vulkan only.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
++        </property>
++       </widget>
++      </item>
+       <item>
+        <widget class="QWidget" name="widget_shader" native="true">
+         <layout class="QHBoxLayout" name="horizontalLayout_2">
+diff --git a/src/citra_qt/configuration/configure_graphics.cpp b/src/citra_qt/configuration/configure_graphics.cpp
+index a6a6f3fbc..c6962b4da 100644
+--- a/src/citra_qt/configuration/configure_graphics.cpp
++++ b/src/citra_qt/configuration/configure_graphics.cpp
+@@ -157,6 +157,10 @@ void ConfigureGraphics::SetConfiguration() {
+         ui->toggle_shader_jit->setChecked(Settings::values.use_shader_jit.GetValue());
+         ui->toggle_display_refresh_rate_detection->setChecked(
+             Settings::values.use_display_refresh_rate_detection.GetValue());
++        // Front-buffer scanout is Android only; elsewhere it falls back to low-latency, so
++        // show it as that
++        ui->latency_mode_combobox->setCurrentIndex(
++            Settings::values.latency_mode.GetValue() == Settings::LatencyMode::Standard ? 0 : 1);
+     }
+     ui->simulate_3ds_gpu_timings->setChecked(Settings::values.simulate_3ds_gpu_timings.GetValue());
+ }
+@@ -201,6 +205,13 @@ void ConfigureGraphics::ApplyConfiguration() {
+         Settings::values.use_shader_jit = ui->toggle_shader_jit->isChecked();
+         Settings::values.use_display_refresh_rate_detection =
+             ui->toggle_display_refresh_rate_detection->isChecked();
++        // Keep the current mode if it is already low-latency (or Android's front-buffer mode)
++        const bool low_latency = ui->latency_mode_combobox->currentIndex() == 1;
++        if (!low_latency) {
++            Settings::values.latency_mode = Settings::LatencyMode::Standard;
++        } else if (Settings::values.latency_mode.GetValue() == Settings::LatencyMode::Standard) {
++            Settings::values.latency_mode = Settings::LatencyMode::LowLatency;
++        }
+     }
+ }
+ 
+@@ -244,6 +255,7 @@ void ConfigureGraphics::SetupPerGameUI() {
+ 
+     ui->toggle_shader_jit->setVisible(false);
+     ui->toggle_display_refresh_rate_detection->setVisible(false);
++    ui->latency_mode_widget->setVisible(false);
+ 
+     ConfigurationShared::SetColoredComboBox(
+         ui->graphics_api_combo, ui->graphics_api_group,
+diff --git a/src/citra_qt/configuration/configure_graphics.ui b/src/citra_qt/configuration/configure_graphics.ui
+index df868c9a7..a2c34ac8c 100644
+--- a/src/citra_qt/configuration/configure_graphics.ui
++++ b/src/citra_qt/configuration/configure_graphics.ui
+@@ -344,6 +344,51 @@
+         </property>
+        </widget>
+       </item>
++      <item>
++       <widget class="QWidget" name="latency_mode_widget" native="true">
++        <layout class="QHBoxLayout" name="latency_mode_layout">
++         <property name="leftMargin">
++          <number>0</number>
++         </property>
++         <property name="topMargin">
++          <number>0</number>
++         </property>
++         <property name="rightMargin">
++          <number>0</number>
++         </property>
++         <property name="bottomMargin">
++          <number>0</number>
++         </property>
++         <item>
++          <widget class="QLabel" name="latency_mode_label">
++           <property name="toolTip">
++            <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;Balances input lag against hitch tolerance. Low-latency paces frames tightly and adjusts the frame delay automatically (Auto Frame Delay), at the cost of less cushion against hitches.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
++           </property>
++           <property name="text">
++            <string>Latency Mode</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QComboBox" name="latency_mode_combobox">
++           <property name="toolTip">
++            <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;Balances input lag against hitch tolerance. Low-latency paces frames tightly and adjusts the frame delay automatically (Auto Frame Delay), at the cost of less cushion against hitches.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
++           </property>
++          <item>
++           <property name="text">
++            <string>Standard</string>
++           </property>
++          </item>
++          <item>
++           <property name="text">
++            <string>Low-latency (Auto Frame Delay)</string>
++           </property>
++          </item>
++          </widget>
++         </item>
++        </layout>
++       </widget>
++      </item>
+       <item>
+        <widget class="QWidget" name="delay_render_layout" native="true">
+         <layout class="QHBoxLayout" name="delay_render_layout_inner">
+diff --git a/src/citra_qt/configuration/configure_layout.cpp b/src/citra_qt/configuration/configure_layout.cpp
+index d69143313..60c9c75f3 100644
+--- a/src/citra_qt/configuration/configure_layout.cpp
++++ b/src/citra_qt/configuration/configure_layout.cpp
+@@ -20,6 +20,11 @@ ConfigureLayout::ConfigureLayout(QWidget* parent)
+     SetupPerGameUI();
+     SetConfiguration();
+ 
++    // The 16:9 top screen needs Vulkan
++    ui->toggle_wide_top_screen->setEnabled(Settings::GetWorkingGraphicsAPI() ==
++                                               Settings::GraphicsAPI::Vulkan &&
++                                           ui->toggle_wide_top_screen->isEnabled());
++
+     ui->large_screen_proportion->setEnabled(
+         (Settings::values.layout_option.GetValue() == Settings::LayoutOption::LargeScreen));
+     connect(ui->layout_combobox,
+@@ -41,13 +46,20 @@ ConfigureLayout::ConfigureLayout(QWidget* parent)
+     ui->single_screen_layout_config_group->setEnabled(
+         (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SingleScreen) ||
+         (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows));
+-    connect(ui->layout_combobox,
+-            static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this,
+-            [this](int currentIndex) {
+-                ui->single_screen_layout_config_group->setEnabled(
+-                    (currentIndex == (uint)(Settings::LayoutOption::SingleScreen)) ||
+-                    (currentIndex == (uint)(Settings::LayoutOption::SeparateWindows)));
+-            });
++    connect(
++        ui->layout_combobox, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
++        this, [this](int currentIndex) {
++            // Per game, the list starts with "Use global configuration" and a separator
++            const auto layout = Settings::IsConfiguringGlobal()
++                                    ? static_cast<Settings::LayoutOption>(currentIndex)
++                                : currentIndex == ConfigurationShared::USE_GLOBAL_INDEX
++                                    ? Settings::values.layout_option.GetValue(true)
++                                    : static_cast<Settings::LayoutOption>(
++                                          currentIndex - ConfigurationShared::USE_GLOBAL_OFFSET);
++            ui->single_screen_layout_config_group->setEnabled(
++                layout == Settings::LayoutOption::SingleScreen ||
++                layout == Settings::LayoutOption::SeparateWindows);
++        });
+ 
+     ui->custom_layout_group->setEnabled(
+         (Settings::values.layout_option.GetValue() == Settings::LayoutOption::CustomLayout));
+@@ -128,13 +140,20 @@ void ConfigureLayout::SetConfiguration() {
+     if (!Settings::IsConfiguringGlobal()) {
+         ConfigurationShared::SetPerGameSetting(ui->layout_combobox,
+                                                &Settings::values.layout_option);
++        ConfigurationShared::SetPerGameSetting(ui->aspect_ratio_combobox,
++                                               &Settings::values.aspect_ratio);
++        ConfigurationShared::SetHighlight(ui->widget_aspect_ratio,
++                                          !Settings::values.aspect_ratio.UsingGlobal());
+     } else {
+         ui->layout_combobox->setCurrentIndex(
+             static_cast<int>(Settings::values.layout_option.GetValue()));
++        ui->aspect_ratio_combobox->setCurrentIndex(
++            static_cast<int>(Settings::values.aspect_ratio.GetValue()));
+     }
+ 
+     ui->toggle_swap_screen->setChecked(Settings::values.swap_screen.GetValue());
+     ui->toggle_upright_screen->setChecked(Settings::values.upright_screen.GetValue());
++    ui->toggle_wide_top_screen->setChecked(Settings::values.wide_top_screen.GetValue());
+     ui->screen_gap->setValue(Settings::values.screen_gap.GetValue());
+     ui->large_screen_proportion->setValue(Settings::values.large_screen_proportion.GetValue());
+     ui->small_screen_position_combobox->setCurrentIndex(
+@@ -200,6 +219,10 @@ void ConfigureLayout::ApplyConfiguration() {
+                                              swap_screen);
+     ConfigurationShared::ApplyPerGameSetting(&Settings::values.upright_screen,
+                                              ui->toggle_upright_screen, upright_screen);
++    ConfigurationShared::ApplyPerGameSetting(&Settings::values.wide_top_screen,
++                                             ui->toggle_wide_top_screen, wide_top_screen);
++    ConfigurationShared::ApplyPerGameSetting(&Settings::values.aspect_ratio,
++                                             ui->aspect_ratio_combobox);
+ 
+     Settings::values.bg_red = static_cast<float>(bg_color.redF());
+     Settings::values.bg_green = static_cast<float>(bg_color.greenF());
+@@ -211,6 +234,8 @@ void ConfigureLayout::SetupPerGameUI() {
+     if (Settings::IsConfiguringGlobal()) {
+         ui->toggle_swap_screen->setEnabled(Settings::values.swap_screen.UsingGlobal());
+         ui->toggle_upright_screen->setEnabled(Settings::values.upright_screen.UsingGlobal());
++        ui->toggle_wide_top_screen->setEnabled(Settings::values.wide_top_screen.UsingGlobal());
++        ui->widget_aspect_ratio->setEnabled(Settings::values.aspect_ratio.UsingGlobal());
+         return;
+     }
+ 
+@@ -220,6 +245,11 @@ void ConfigureLayout::SetupPerGameUI() {
+                                             swap_screen);
+     ConfigurationShared::SetColoredTristate(ui->toggle_upright_screen,
+                                             Settings::values.upright_screen, upright_screen);
++    ConfigurationShared::SetColoredTristate(ui->toggle_wide_top_screen,
++                                            Settings::values.wide_top_screen, wide_top_screen);
++    ConfigurationShared::SetColoredComboBox(
++        ui->aspect_ratio_combobox, ui->widget_aspect_ratio,
++        static_cast<int>(Settings::values.aspect_ratio.GetValue(true)));
+ 
+     ConfigurationShared::SetColoredComboBox(
+         ui->layout_combobox, ui->widget_layout,
+diff --git a/src/citra_qt/configuration/configure_layout.h b/src/citra_qt/configuration/configure_layout.h
+index fc8cf078d..bd7501754 100644
+--- a/src/citra_qt/configuration/configure_layout.h
++++ b/src/citra_qt/configuration/configure_layout.h
+@@ -40,5 +40,6 @@ private:
+     std::unique_ptr<Ui::ConfigureLayout> ui;
+     ConfigurationShared::CheckState swap_screen;
+     ConfigurationShared::CheckState upright_screen;
++    ConfigurationShared::CheckState wide_top_screen;
+     QColor bg_color;
+ };
+diff --git a/src/citra_qt/configuration/configure_layout.ui b/src/citra_qt/configuration/configure_layout.ui
+index 9f2621269..7e0986e8b 100644
+--- a/src/citra_qt/configuration/configure_layout.ui
++++ b/src/citra_qt/configuration/configure_layout.ui
+@@ -144,6 +144,16 @@
+                 </property>
+                </widget>
+               </item>
++              <item>
++               <widget class="QCheckBox" name="toggle_wide_top_screen">
++                <property name="text">
++                 <string>16:9 top screen</string>
++                </property>
++                <property name="toolTip">
++                 <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;Shows the top screen in 16:9, with more of the scene to the sides where the game allows it. The bottom screen keeps its shape. Some of the built-in mods widen the view to go with it. Vulkan only.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
++                </property>
++               </widget>
++              </item>
+              </layout>
+             </item>
+             <item>
+@@ -589,6 +599,68 @@
+           <string>Single Screen Layout</string>
+          </property>
+          <layout class="QVBoxLayout" name="verticalLayout_6">
++          <item>
++           <widget class="QWidget" name="widget_aspect_ratio" native="true">
++            <property name="toolTip">
++             <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;The shape the screen is shown in. Default keeps the screen's own, and is the only one that integer scaling applies to.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
++            </property>
++            <layout class="QHBoxLayout" name="horizontalLayout_aspect_ratio">
++             <property name="leftMargin">
++              <number>0</number>
++             </property>
++             <property name="topMargin">
++              <number>0</number>
++             </property>
++             <property name="rightMargin">
++              <number>0</number>
++             </property>
++             <property name="bottomMargin">
++              <number>0</number>
++             </property>
++             <item>
++              <widget class="QLabel" name="aspect_ratio_label">
++               <property name="text">
++                <string>Aspect Ratio</string>
++               </property>
++              </widget>
++             </item>
++             <item>
++              <widget class="QComboBox" name="aspect_ratio_combobox">
++               <item>
++                <property name="text">
++                 <string>Default</string>
++                </property>
++               </item>
++               <item>
++                <property name="text">
++                 <string notr="true">16:9</string>
++                </property>
++               </item>
++               <item>
++                <property name="text">
++                 <string notr="true">4:3</string>
++                </property>
++               </item>
++               <item>
++                <property name="text">
++                 <string notr="true">21:9</string>
++                </property>
++               </item>
++               <item>
++                <property name="text">
++                 <string notr="true">16:10</string>
++                </property>
++               </item>
++               <item>
++                <property name="text">
++                 <string>Stretch</string>
++                </property>
++               </item>
++              </widget>
++             </item>
++            </layout>
++           </widget>
++          </item>
+           <item>
+            <layout class="QHBoxLayout" name="horizontalLayout_5">
+             <item>
+diff --git a/src/citra_qt/configuration/configure_mods.cpp b/src/citra_qt/configuration/configure_mods.cpp
+new file mode 100644
+index 000000000..2208dc150
+--- /dev/null
++++ b/src/citra_qt/configuration/configure_mods.cpp
+@@ -0,0 +1,432 @@
++// Copyright Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the misc/licenses/gplv2.txt file included.
++
++#include <algorithm>
++#include <QButtonGroup>
++#include <QCheckBox>
++#include <QDesktopServices>
++#include <QDir>
++#include <QDirIterator>
++#include <QFile>
++#include <QFileDialog>
++#include <QFileInfo>
++#include <QGroupBox>
++#include <QHBoxLayout>
++#include <QLabel>
++#include <QListWidget>
++#include <QMessageBox>
++#include <QPushButton>
++#include <QRadioButton>
++#include <QRegularExpression>
++#include <QSet>
++#include <QUrl>
++#include <QVBoxLayout>
++#include <fmt/format.h>
++#include "citra_qt/configuration/configure_mods.h"
++#include "common/file_util.h"
++#include "common/settings.h"
++
++namespace {
++
++/// File holding an external mod's name (as on Android)
++constexpr char MOD_NAME_FILE[] = "mod_name.txt";
++
++/// Whether a folder holds mod content for the game itself (as on Android)
++bool HasModContent(const QDir& dir) {
++    static const QStringList files{QStringLiteral("code.ips"),  QStringLiteral("code.bps"),
++                                   QStringLiteral("code.bin"),  QStringLiteral("exheader.bin"),
++                                   QStringLiteral("romfs.bin"), QStringLiteral("banner.bnr"),
++                                   QStringLiteral("icon.bin"),  QStringLiteral("logo.bcma.lz")};
++    static const QStringList dirs{QStringLiteral("exefs"), QStringLiteral("romfs"),
++                                  QStringLiteral("romfs_ext")};
++    for (const QFileInfo& entry :
++         dir.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot)) {
++        const QString name = entry.fileName().toLower();
++        if (entry.isDir() ? dirs.contains(name) && !QDir(entry.filePath()).isEmpty()
++                          : files.contains(name)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/// The folder within the user's pick that holds the mod: the pick itself, <title id>/,
++/// luma/titles/<title id>/, or its only subfolder. Empty if none.
++QString ModContentDir(const QString& picked, const QString& title_id) {
++    const QDir dir(picked);
++    if (HasModContent(dir)) {
++        return picked;
++    }
++    for (const QString& sub : QStringList{title_id, QStringLiteral("luma/titles/") + title_id}) {
++        // Case-insensitive, since the title ID can be in either case
++        QString path = dir.path();
++        bool found = true;
++        for (const QString& part : sub.split(QLatin1Char('/'))) {
++            const QStringList entries = QDir(path).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
++            const auto it = std::find_if(entries.begin(), entries.end(), [&](const QString& e) {
++                return e.compare(part, Qt::CaseInsensitive) == 0;
++            });
++            if (it == entries.end()) {
++                found = false;
++                break;
++            }
++            path = QDir(path).filePath(*it);
++        }
++        if (found && HasModContent(QDir(path))) {
++            return path;
++        }
++    }
++    const QStringList subdirs = dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
++    const QStringList files = dir.entryList(QDir::Files);
++    if (subdirs.size() == 1 && files.isEmpty() && HasModContent(QDir(dir.filePath(subdirs[0])))) {
++        return dir.filePath(subdirs[0]);
++    }
++    return {};
++}
++
++bool CopyRecursively(const QString& from, const QString& to) {
++    if (!QDir().mkpath(to)) {
++        return false;
++    }
++    const QDir source(from);
++    // Skip links: one pointing to a parent folder would copy forever
++    for (const QFileInfo& entry : source.entryInfoList(
++             QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden | QDir::NoSymLinks)) {
++        const QString target = QDir(to).filePath(entry.fileName());
++        if (entry.isDir() ? !CopyRecursively(entry.filePath(), target)
++                          : !QFile::copy(entry.filePath(), target)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++QString ModDescription(const QtBundledMods::Mod& mod) {
++    QStringList lines;
++    if (!mod.description.isEmpty()) {
++        lines << mod.description;
++    }
++    if (!mod.version.isEmpty()) {
++        lines << ConfigureMods::tr("For version: %1").arg(mod.version);
++    }
++    if (mod.refresh > 1) {
++        lines << ConfigureMods::tr("Runs the emulated display at %1 Hz: it is seen in full only on "
++                                   "a display that refreshes as fast.")
++                     .arg(60 * mod.refresh);
++    }
++    if (!mod.credit.isEmpty()) {
++        lines << ConfigureMods::tr("Credit: %1").arg(mod.credit);
++    }
++    return lines.join(QLatin1Char('\n'));
++}
++
++} // Anonymous namespace
++
++ConfigureMods::ConfigureMods(u64 title_id_, QWidget* parent)
++    : QWidget(parent), title_id{title_id_}, mods{QtBundledMods::ModsFor(title_id_)} {
++    auto* const layout = new QVBoxLayout(this);
++
++    auto* const note = new QLabel(
++        tr("Mods are put into the game when it starts: a change takes effect at its next start."),
++        this);
++    note->setWordWrap(true);
++    layout->addWidget(note);
++
++    auto* const built_in = new QGroupBox(tr("Built-in Mods"), this);
++    auto* const built_in_layout = new QVBoxLayout(built_in);
++    AddBuiltInMods(built_in_layout);
++    layout->addWidget(built_in);
++
++    auto* const external = new QGroupBox(tr("External Mods"), this);
++    auto* const external_layout = new QVBoxLayout(external);
++    auto* const external_note = new QLabel(
++        tr("Mod folders imported for this game, each turned on or off on its own. Those that are "
++           "on are used in this order, before any mod in the game's own load/mods folder."),
++        external);
++    external_note->setWordWrap(true);
++    external_layout->addWidget(external_note);
++    external_list = new QListWidget(external);
++    external_layout->addWidget(external_list);
++    auto* const buttons = new QHBoxLayout;
++    auto* const import_button = new QPushButton(tr("Import Folder..."), external);
++    remove_button = new QPushButton(tr("Remove"), external);
++    auto* const open_button = new QPushButton(tr("Open Folder"), external);
++    buttons->addWidget(import_button);
++    buttons->addWidget(remove_button);
++    buttons->addStretch();
++    buttons->addWidget(open_button);
++    external_layout->addLayout(buttons);
++    layout->addWidget(external, 1);
++
++    connect(import_button, &QPushButton::clicked, this, &ConfigureMods::ImportExternalMod);
++    connect(remove_button, &QPushButton::clicked, this, &ConfigureMods::RemoveExternalMod);
++    connect(open_button, &QPushButton::clicked, this, [this] {
++        QDir().mkpath(ExternalRoot());
++        QDesktopServices::openUrl(QUrl::fromLocalFile(ExternalRoot()));
++    });
++    connect(external_list, &QListWidget::currentRowChanged, this,
++            [this](int row) { remove_button->setEnabled(row >= 0); });
++
++    SetConfiguration();
++}
++
++ConfigureMods::~ConfigureMods() = default;
++
++void ConfigureMods::AddBuiltInMods(QVBoxLayout* layout) {
++    for (const auto& mod : mods) {
++        if (!mod.addon) {
++            frame_rate_mods.push_back(&mod);
++        }
++    }
++    if (mods.empty()) {
++        layout->addWidget(new QLabel(tr("There are no built-in mods for this game."), this));
++        return;
++    }
++
++    if (!frame_rate_mods.empty()) {
++        layout->addWidget(new QLabel(tr("Frame rate:"), this));
++        frame_rate_group = new QButtonGroup(this);
++        auto* const none = new QRadioButton(tr("None (the game's own)"), this);
++        frame_rate_group->addButton(none, 0);
++        layout->addWidget(none);
++        for (std::size_t index = 0; index < frame_rate_mods.size(); index++) {
++            const auto& mod = *frame_rate_mods[index];
++            auto* const button = new QRadioButton(mod.name, this);
++            button->setToolTip(ModDescription(mod));
++            frame_rate_group->addButton(button, static_cast<int>(index) + 1);
++            layout->addWidget(button);
++        }
++    }
++
++    bool has_addons = false;
++    for (const auto& mod : mods) {
++        if (!mod.addon) {
++            continue;
++        }
++        if (!has_addons) {
++            layout->addWidget(new QLabel(tr("Add-ons:"), this));
++            has_addons = true;
++        }
++        auto* const box = new QCheckBox(mod.name, this);
++        QString description = ModDescription(mod);
++        if (mod.wide) {
++            // The core adds it whenever the 16:9 top screen is on
++            box->setEnabled(false);
++            box->setChecked(Settings::values.wide_top_screen.GetValue());
++            box->setText(tr("%1 (with the 16:9 top screen)").arg(mod.name));
++            description += QStringLiteral("\n") +
++                           tr("Used whenever the 16:9 top screen is on (Layout), and only then.");
++        }
++        box->setToolTip(description.trimmed());
++        addon_boxes.emplace_back(box, &mod);
++        layout->addWidget(box);
++    }
++}
++
++void ConfigureMods::SetConfiguration() {
++    const QStringList chosen = QString::fromStdString(Settings::values.fps_mod.GetValue())
++                                   .split(QLatin1Char('+'), Qt::SkipEmptyParts);
++    unknown_mods.clear();
++    for (const QString& id : chosen) {
++        if (std::none_of(mods.begin(), mods.end(),
++                         [&id](const QtBundledMods::Mod& mod) { return mod.id == id; })) {
++            unknown_mods << id;
++        }
++    }
++    if (frame_rate_group) {
++        int checked = 0;
++        for (std::size_t index = 0; index < frame_rate_mods.size(); index++) {
++            if (chosen.contains(frame_rate_mods[index]->id)) {
++                checked = static_cast<int>(index) + 1;
++                break;
++            }
++        }
++        frame_rate_group->button(checked)->setChecked(true);
++    }
++    for (auto& [box, mod] : addon_boxes) {
++        if (!mod->wide) {
++            box->setChecked(chosen.contains(mod->id));
++        }
++    }
++    LoadExternalMods(QString::fromStdString(Settings::values.external_mods.GetValue())
++                         .split(QLatin1Char('+'), Qt::SkipEmptyParts));
++}
++
++void ConfigureMods::ApplyConfiguration() {
++    // At most one frame-rate mod, then the add-ons (the core handles the 16:9 one)
++    QStringList chosen;
++    if (frame_rate_group && frame_rate_group->checkedId() > 0) {
++        chosen << frame_rate_mods[frame_rate_group->checkedId() - 1]->id;
++    }
++    for (const auto& [box, mod] : addon_boxes) {
++        if (!mod->wide && box->isChecked()) {
++            chosen << mod->id;
++        }
++    }
++    chosen << unknown_mods;
++    Settings::values.fps_mod = chosen.join(QLatin1Char('+')).toStdString();
++
++    QStringList enabled;
++    for (int row = 0; row < external_list->count(); row++) {
++        const QListWidgetItem* item = external_list->item(row);
++        if (item->checkState() == Qt::Checked) {
++            enabled << item->data(Qt::UserRole).toString();
++        }
++    }
++    Settings::values.external_mods = enabled.join(QLatin1Char('+')).toStdString();
++}
++
++QString ConfigureMods::ExternalRoot() const {
++    return QString::fromStdString(fmt::format(
++        "{}mods/{:016X}/external", FileUtil::GetUserPath(FileUtil::UserPath::LoadDir), title_id));
++}
++
++void ConfigureMods::LoadExternalMods(const QStringList& enabled) {
++    external_list->clear();
++    // Enabled mods first, in load order, then the rest by name
++    QStringList ids = QDir(ExternalRoot()).entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
++    std::stable_sort(ids.begin(), ids.end(), [&enabled](const QString& a, const QString& b) {
++        const auto place = [&enabled](const QString& id) {
++            const qsizetype at = enabled.indexOf(id);
++            return at < 0 ? enabled.size() : at;
++        };
++        return place(a) < place(b);
++    });
++    for (const QString& id : ids) {
++        QString name = id;
++        QFile name_file(QDir(ExternalRoot())
++                            .filePath(id + QLatin1Char('/') + QString::fromLatin1(MOD_NAME_FILE)));
++        if (name_file.open(QIODevice::ReadOnly | QIODevice::Text)) {
++            const QString read = QString::fromUtf8(name_file.readAll()).trimmed();
++            if (!read.isEmpty()) {
++                name = read;
++            }
++        }
++        auto* const item = new QListWidgetItem(name, external_list);
++        item->setData(Qt::UserRole, id);
++        item->setToolTip(QDir(ExternalRoot()).filePath(id));
++        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
++        item->setCheckState(enabled.contains(id) ? Qt::Checked : Qt::Unchecked);
++    }
++    remove_button->setEnabled(external_list->currentRow() >= 0);
++}
++
++void ConfigureMods::ImportExternalMod() {
++    const QString picked =
++        QFileDialog::getExistingDirectory(this, tr("Select the Mod's Folder"), QString());
++    if (picked.isEmpty()) {
++        return;
++    }
++    const QString title = QStringLiteral("%1").arg(title_id, 16, 16, QLatin1Char('0')).toUpper();
++    const QString content = ModContentDir(picked, title);
++    if (content.isEmpty()) {
++        QMessageBox::warning(
++            this, tr("Import Mod"),
++            tr("No mod was found in that folder. A mod's folder holds code.ips, code.bps, "
++               "exheader.bin, an exefs or romfs folder or the like, directly or in a folder "
++               "named after the game's title ID (%1).")
++                .arg(title));
++        return;
++    }
++
++    // Name it after the folder, or its parent when the folder name is generic ("romfs" or
++    // the title ID, say)
++    static const QStringList generic{
++        QStringLiteral("citra"), QStringLiteral("3ds"),    QStringLiteral("azahar"),
++        QStringLiteral("exefs"), QStringLiteral("romfs"),  QStringLiteral("mod"),
++        QStringLiteral("mods"),  QStringLiteral("titles"), QStringLiteral("luma")};
++    const QFileInfo picked_info(picked);
++    QString name = picked_info.fileName().trimmed();
++    if (name.isEmpty() || generic.contains(name.toLower()) ||
++        name.compare(title, Qt::CaseInsensitive) == 0) {
++        const QString parent = picked_info.dir().dirName().trimmed();
++        if (!parent.isEmpty()) {
++            name = name.isEmpty() || name.compare(title, Qt::CaseInsensitive) == 0
++                       ? parent
++                       : QStringLiteral("%1 (%2)").arg(parent, name);
++        }
++    }
++    if (name.isEmpty()) {
++        name = tr("External Mod");
++    }
++
++    // Folder name: the mod name with unsafe characters replaced ('+' separates the list)
++    QString id = name;
++    id.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._ -]")), QStringLiteral("_"));
++    id = id.trimmed().left(64);
++    if (id.isEmpty() || id == QStringLiteral(".") || id == QStringLiteral("..")) {
++        id = QStringLiteral("mod");
++    }
++    const QDir root(ExternalRoot());
++    // Refuse the mods folder or any folder containing it (it would be copied into itself)
++    // Compare resolved paths, also for the mods folder if it doesn't exist yet
++    const QString content_path = QDir(content).canonicalPath();
++    const QString root_canonical = QDir(ExternalRoot()).canonicalPath();
++    const QString root_path =
++        root_canonical.isEmpty() ? QDir(ExternalRoot()).absolutePath() : root_canonical;
++    const auto contains = [](const QString& outer, const QString& inner) {
++        return !outer.isEmpty() && (inner == outer || inner.startsWith(outer + QLatin1Char('/')));
++    };
++    if (contains(content_path, root_path) || contains(root_path, content_path)) {
++        QMessageBox::warning(this, tr("Import Mod"),
++                             tr("That folder holds this game's external mods, or is one of them. "
++                                "Pick a mod's folder from elsewhere."));
++        return;
++    }
++    QString unique = id;
++    for (int index = 2; root.exists(unique); index++) {
++        unique = QStringLiteral("%1_%2").arg(id).arg(index);
++    }
++    const QString target = root.filePath(unique);
++
++    if (!CopyRecursively(content, target)) {
++        QDir(target).removeRecursively();
++        QMessageBox::warning(this, tr("Import Mod"),
++                             tr("The mod could not be copied to %1.").arg(target));
++        return;
++    }
++    QFile name_file(QDir(target).filePath(QString::fromLatin1(MOD_NAME_FILE)));
++    if (name_file.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
++        name_file.write(name.toUtf8());
++    }
++
++    // Keep the list's current choices and enable the new mod
++    QStringList enabled;
++    for (int row = 0; row < external_list->count(); row++) {
++        const QListWidgetItem* item = external_list->item(row);
++        if (item->checkState() == Qt::Checked) {
++            enabled << item->data(Qt::UserRole).toString();
++        }
++    }
++    enabled << unique;
++    LoadExternalMods(enabled);
++}
++
++void ConfigureMods::RemoveExternalMod() {
++    QListWidgetItem* const item = external_list->currentItem();
++    if (!item) {
++        return;
++    }
++    const QString id = item->data(Qt::UserRole).toString();
++    if (QMessageBox::question(
++            this, tr("Remove Mod"), tr("Delete the mod \"%1\" and its files?").arg(item->text()),
++            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
++        return;
++    }
++    const QString path = QDir(ExternalRoot()).filePath(id);
++    // A link is removed itself, not its target
++    const bool removed =
++        QFileInfo(path).isSymLink() ? QFile::remove(path) : QDir(path).removeRecursively();
++    if (!removed) {
++        QMessageBox::warning(this, tr("Remove Mod"), tr("The mod's folder could not be deleted."));
++    }
++    QStringList enabled;
++    for (int row = 0; row < external_list->count(); row++) {
++        const QListWidgetItem* other = external_list->item(row);
++        if (other != item && other->checkState() == Qt::Checked) {
++            enabled << other->data(Qt::UserRole).toString();
++        }
++    }
++    LoadExternalMods(enabled);
++}
+diff --git a/src/citra_qt/configuration/configure_mods.h b/src/citra_qt/configuration/configure_mods.h
+new file mode 100644
+index 000000000..57c3dc00b
+--- /dev/null
++++ b/src/citra_qt/configuration/configure_mods.h
+@@ -0,0 +1,53 @@
++// Copyright Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the misc/licenses/gplv2.txt file included.
++
++#pragma once
++
++#include <vector>
++#include <QString>
++#include <QWidget>
++#include "citra_qt/util/bundled_mods.h"
++#include "common/common_types.h"
++
++class QButtonGroup;
++class QCheckBox;
++class QListWidget;
++class QPushButton;
++class QVBoxLayout;
++
++/**
++ * A game's Mods tab: its built-in mods (one frame-rate mod and any add-ons, see
++ * FileSys::BundledMods) and external mods, folders the user imports into
++ * load/mods/<title id>/external/. The choices are per-game settings applied at boot:
++ * Settings::values.fps_mod and Settings::values.external_mods.
++ */
++class ConfigureMods : public QWidget {
++    Q_OBJECT
++
++public:
++    explicit ConfigureMods(u64 title_id, QWidget* parent = nullptr);
++    ~ConfigureMods() override;
++
++    void SetConfiguration();
++    void ApplyConfiguration();
++
++private:
++    void AddBuiltInMods(QVBoxLayout* layout);
++    void LoadExternalMods(const QStringList& enabled);
++    void ImportExternalMod();
++    void RemoveExternalMod();
++    /// Folder holding the game's external mods
++    QString ExternalRoot() const;
++
++    u64 title_id;
++    std::vector<QtBundledMods::Mod> mods;
++    /// Frame-rate mod buttons, "None" first; button id N is frame_rate_mods[N - 1]
++    QButtonGroup* frame_rate_group = nullptr;
++    std::vector<const QtBundledMods::Mod*> frame_rate_mods;
++    std::vector<std::pair<QCheckBox*, const QtBundledMods::Mod*>> addon_boxes;
++    /// Chosen mods missing from this build, kept as they are
++    QStringList unknown_mods;
++    QListWidget* external_list = nullptr;
++    QPushButton* remove_button = nullptr;
++};
+diff --git a/src/citra_qt/configuration/configure_per_game.cpp b/src/citra_qt/configuration/configure_per_game.cpp
+index 1de7156ba..409719b0c 100644
+--- a/src/citra_qt/configuration/configure_per_game.cpp
++++ b/src/citra_qt/configuration/configure_per_game.cpp
+@@ -20,6 +20,7 @@
+ #include "citra_qt/configuration/configure_general.h"
+ #include "citra_qt/configuration/configure_graphics.h"
+ #include "citra_qt/configuration/configure_layout.h"
++#include "citra_qt/configuration/configure_mods.h"
+ #include "citra_qt/configuration/configure_per_game.h"
+ #include "citra_qt/configuration/configure_system.h"
+ #include "citra_qt/util/util.h"
+@@ -48,6 +49,9 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const QString
+     system_tab = std::make_unique<ConfigureSystem>(system, this);
+     debug_tab = std::make_unique<ConfigureDebug>(is_powered_on, this);
+     cheat_tab = std::make_unique<ConfigureCheats>(system.CheatEngine(), title_id, this);
++    if (title_id != 0) {
++        mods_tab = std::make_unique<ConfigureMods>(title_id, this);
++    }
+ 
+     ui->setupUi(this);
+ 
+@@ -59,6 +63,9 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const QString
+     ui->tabWidget->addTab(audio_tab.get(), tr("Audio"));
+     ui->tabWidget->addTab(debug_tab.get(), tr("Debug"));
+     ui->tabWidget->addTab(cheat_tab.get(), tr("Cheats"));
++    if (mods_tab) {
++        ui->tabWidget->addTab(mods_tab.get(), tr("Mods"));
++    }
+ 
+     setFocusPolicy(Qt::ClickFocus);
+     setWindowTitle(tr("Properties"));
+@@ -115,6 +122,9 @@ void ConfigurePerGame::ApplyConfiguration() {
+     graphics_tab->ApplyConfiguration();
+     audio_tab->ApplyConfiguration();
+     debug_tab->ApplyConfiguration();
++    if (mods_tab) {
++        mods_tab->ApplyConfiguration();
++    }
+ 
+     system.ApplySettings();
+     Settings::LogSettings();
+diff --git a/src/citra_qt/configuration/configure_per_game.h b/src/citra_qt/configuration/configure_per_game.h
+index 68d55756a..e32f0678c 100644
+--- a/src/citra_qt/configuration/configure_per_game.h
++++ b/src/citra_qt/configuration/configure_per_game.h
+@@ -23,6 +23,7 @@ class ConfigureGraphics;
+ class ConfigureSystem;
+ class ConfigureDebug;
+ class ConfigureCheats;
++class ConfigureMods;
+ 
+ class QGraphicsScene;
+ class QStandardItem;
+@@ -77,4 +78,5 @@ private:
+     std::unique_ptr<ConfigureSystem> system_tab;
+     std::unique_ptr<ConfigureDebug> debug_tab;
+     std::unique_ptr<ConfigureCheats> cheat_tab;
++    std::unique_ptr<ConfigureMods> mods_tab;
+ };
+diff --git a/src/citra_qt/util/bundled_mods.cpp b/src/citra_qt/util/bundled_mods.cpp
+new file mode 100644
+index 000000000..66ed9b1f8
+--- /dev/null
++++ b/src/citra_qt/util/bundled_mods.cpp
+@@ -0,0 +1,152 @@
++// Copyright Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the misc/licenses/gplv2.txt file included.
++
++#include <algorithm>
++#include <iterator>
++#include <string>
++#include <utility>
++#include <QDir>
++#include <QDirIterator>
++#include <QFile>
++#include <QStringList>
++#include <fmt/format.h>
++#include "citra_qt/util/bundled_mods.h"
++#include "common/file_util.h"
++#include "common/hash.h"
++#include "common/logging/log.h"
++#include "core/file_sys/bundled_mods.h"
++
++namespace QtBundledMods {
++
++namespace {
++
++constexpr char RESOURCES[] = ":/bundled_mods";
++
++std::string root;
++
++/// Folder the mods are unpacked to
++std::string Folder() {
++    return FileUtil::GetUserPath(FileUtil::UserPath::CacheDir) + "bundled_mods/";
++}
++
++/// A mod.ini's key/value pairs ("variant" and "state" can repeat)
++std::vector<std::pair<QString, QString>> ReadIni(const QString& path) {
++    std::vector<std::pair<QString, QString>> entries;
++    QFile file(path);
++    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
++        return entries;
++    }
++    const QStringList lines = QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'));
++    for (QString line : lines) {
++        // As in the core: ';' or '#' starts a comment
++        for (const QChar mark : {QLatin1Char(';'), QLatin1Char('#')}) {
++            if (const qsizetype at = line.indexOf(mark); at >= 0) {
++                line.truncate(at);
++            }
++        }
++        const qsizetype equals = line.indexOf(QLatin1Char('='));
++        if (equals < 0) {
++            continue;
++        }
++        entries.emplace_back(line.left(equals).trimmed(), line.mid(equals + 1).trimmed());
++    }
++    return entries;
++}
++
++} // Anonymous namespace
++
++void Install() {
++    // The files in a fixed order, and a hash of their names and contents; unpack again only
++    // when it differs from the last unpack
++    std::vector<std::pair<QString, QByteArray>> files;
++    QDirIterator it(QString::fromLatin1(RESOURCES), QDir::Files, QDirIterator::Subdirectories);
++    while (it.hasNext()) {
++        const QString path = it.next();
++        QFile file(path);
++        if (!file.open(QIODevice::ReadOnly)) {
++            continue;
++        }
++        // Path relative to ":/bundled_mods/"
++        files.emplace_back(path.mid(static_cast<qsizetype>(std::size(RESOURCES))), file.readAll());
++    }
++    if (files.empty()) {
++        LOG_INFO(Frontend, "No built-in mods in this build");
++        return;
++    }
++    std::sort(files.begin(), files.end(),
++              [](const auto& a, const auto& b) { return a.first < b.first; });
++    u64 hash = 0;
++    for (const auto& [name, data] : files) {
++        const QByteArray name_bytes = name.toUtf8();
++        hash = hash * 31 + Common::ComputeHash64(name_bytes.constData(), name_bytes.size());
++        hash = hash * 31 + Common::ComputeHash64(data.constData(), data.size());
++    }
++    const std::string stamp = fmt::format("{:016x}", hash);
++
++    const std::string folder = Folder();
++    const std::string stamp_path = folder + ".version";
++    std::string unpacked;
++    FileUtil::ReadFileToString(true, stamp_path, unpacked);
++    if (unpacked != stamp) {
++        FileUtil::DeleteDirRecursively(folder);
++        bool written = true;
++        for (const auto& [name, data] : files) {
++            const std::string path = folder + name.toStdString();
++            written &= FileUtil::CreateFullPath(path) &&
++                       FileUtil::WriteStringToFile(
++                           false, path, std::string_view(data.constData(), data.size())) ==
++                           static_cast<std::size_t>(data.size());
++        }
++        if (!written) {
++            LOG_ERROR(Frontend, "Could not unpack the built-in mods to {}", folder);
++            return;
++        }
++        FileUtil::WriteStringToFile(true, stamp_path, stamp);
++        LOG_INFO(Frontend, "Unpacked {} files of built-in mods to {}", files.size(), folder);
++    }
++    root = folder;
++    FileSys::BundledMods::SetRoot(root);
++}
++
++std::vector<Mod> ModsFor(u64 title_id) {
++    std::vector<Mod> mods;
++    if (root.empty()) {
++        return mods;
++    }
++    const QDir game_dir(QString::fromStdString(fmt::format("{}{:016X}", root, title_id)));
++    for (const QString& id : game_dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
++        const auto entries = ReadIni(game_dir.filePath(id + QStringLiteral("/mod.ini")));
++        if (entries.empty()) {
++            continue;
++        }
++        Mod mod;
++        mod.id = id;
++        mod.name = id;
++        for (const auto& [key, value] : entries) {
++            if (key == QStringLiteral("name")) {
++                mod.name = value;
++            } else if (key == QStringLiteral("version")) {
++                mod.version = value;
++            } else if (key == QStringLiteral("description")) {
++                mod.description = value;
++            } else if (key == QStringLiteral("credit")) {
++                mod.credit = value;
++            } else if (key == QStringLiteral("fps")) {
++                mod.fps = value.toInt();
++            } else if (key == QStringLiteral("refresh")) {
++                mod.refresh = std::clamp(value.toInt(), 1, 2);
++            } else if (key == QStringLiteral("addon")) {
++                mod.addon = value != QStringLiteral("0");
++            } else if (key == QStringLiteral("wide")) {
++                mod.wide = value != QStringLiteral("0");
++            }
++        }
++        mods.push_back(std::move(mod));
++    }
++    std::stable_sort(mods.begin(), mods.end(),
++                     [](const Mod& a, const Mod& b) { return a.fps < b.fps; });
++    return mods;
++}
++
++} // namespace QtBundledMods
+diff --git a/src/citra_qt/util/bundled_mods.h b/src/citra_qt/util/bundled_mods.h
+new file mode 100644
+index 000000000..cba5d4746
+--- /dev/null
++++ b/src/citra_qt/util/bundled_mods.h
+@@ -0,0 +1,43 @@
++// Copyright Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the misc/licenses/gplv2.txt file included.
++
++#pragma once
++
++#include <vector>
++#include <QString>
++#include "common/common_types.h"
++
++/**
++ * Built-in mods (FileSys::BundledMods) on desktop. They ship as Qt resources from the same
++ * folder as Android's (src/android/app/src/main/assets/bundled_mods) and are unpacked to the
++ * cache folder, since the core reads them as files.
++ */
++namespace QtBundledMods {
++
++struct Mod {
++    /// Folder name, stored in the game's fps_mod setting
++    QString id;
++    QString name;
++    QString version;
++    QString description;
++    /// Credits
++    QString credit;
++    /// The frame rate it gives
++    int fps = 60;
++    /// Emulated display rate it needs, in multiples of 60 Hz
++    int refresh = 1;
++    /// An add-on (a free camera, say), toggled on its own. The rest are frame-rate mods, one
++    /// per game at a time.
++    bool addon = false;
++    /// Companion add-on for the 16:9 top screen; the core uses it whenever that is on
++    bool wide = false;
++};
++
++/// Unpacks the mods (only when they changed) and tells the core where they are
++void Install();
++
++/// A game's mods, slowest frame rate first (empty if none or not installed)
++std::vector<Mod> ModsFor(u64 title_id);
++
++} // namespace QtBundledMods
+diff --git a/src/common/settings.cpp b/src/common/settings.cpp
+index ddcc8fdfc..b2aebbb54 100644
+--- a/src/common/settings.cpp
++++ b/src/common/settings.cpp
+@@ -261,6 +261,8 @@ void RestoreGlobalState(bool is_powered_on) {
+     values.layouts_to_cycle.SetGlobal(true);
+     values.swap_screen.SetGlobal(true);
+     values.upright_screen.SetGlobal(true);
++    values.aspect_ratio.SetGlobal(true);
++    values.wide_top_screen.SetGlobal(true);
+     values.large_screen_proportion.SetGlobal(true);
+     values.screen_gap.SetGlobal(true);
+     values.small_screen_position.SetGlobal(true);
+-- 
+2.34.1
+

@@ -3,8 +3,7 @@
 Linux arm64 AppImage of [Azahar RF](https://github.com/rfandango/azahar-rf) (3DS) with the built-in
 mods of the Android app: 60 / 120 FPS, 16:9, free camera and high detail models.
 
-Right-click a game in the list and choose **Mods...**. Choices are used the next time the game starts.
-Games with built-in mods have the entry in bold.
+Right-click a game, choose **Properties**, then the **Mods** tab.
 
 ## Automatic updates
 
@@ -20,10 +19,11 @@ The app also looks for a new one each time it is opened (**Help > Update Azahar 
 
 ## Patches
 
-- `patches/0001` to `0009`: second screen (DRM lease) and fixes, from
-  [FeralAI/azahar-rf-drm-lease-appimage](https://github.com/FeralAI/azahar-rf-drm-lease-appimage)
-- `patches/0010` to `0012`: the Mods menu, the mods packed into the program, every image shown at 120 Hz, and
-  updating when opened
+- `patches/feral`: copies of [FeralAI's patches](https://github.com/FeralAI/azahar-rf-drm-lease-appimage)
+  (second screen, fixes, and the Mods tab: right-click a game > Properties > Mods). The newest ones are
+  used when they fit.
+- `patches/1001`: every image of the 120 FPS mods shown on Linux and in Game Mode
+- `patches/1002`: updating when opened; moves choices from the old Mods menu into the Mods tab
 
 Packaged with [Azahar-AppImage-Enhanced](https://github.com/pkgforge-dev/Azahar-AppImage-Enhanced).
 Unofficial: do not report problems with it to Azahar or Azahar RF. GPLv2 or later, as Azahar.
