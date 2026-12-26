@@ -1,0 +1,69 @@
+From 405e82ae0eb7712a73fa3cdb659848ee963284ff Mon Sep 17 00:00:00 2001
+From: christianball123 <christianball123@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 02:10:31 -0500
+Subject: [PATCH] Do not hold the 120 FPS mods to the display's rate
+
+---
+ src/citra_qt/citra_qt.cpp                       | 11 +++--------
+ src/video_core/renderer_vulkan/vk_swapchain.cpp |  9 +++++++++
+ 2 files changed, 12 insertions(+), 8 deletions(-)
+
+diff --git a/src/citra_qt/citra_qt.cpp b/src/citra_qt/citra_qt.cpp
+index e0d156aca..7619ecf9e 100644
+--- a/src/citra_qt/citra_qt.cpp
++++ b/src/citra_qt/citra_qt.cpp
+@@ -119,7 +119,6 @@
+ #include "core/file_sys/archive_extsavedata.h"
+ #include "core/file_sys/archive_source_sd_savedata.h"
+ #include "core/file_sys/bundled_mods.h"
+-#include <QScreen>
+ #include "core/frontend/applets/default_applets.h"
+ #include "core/hle/service/am/am.h"
+ #include "core/hle/service/fs/archive.h"
+@@ -3980,13 +3979,9 @@ void GMainWindow::UpdateStatusBar() {
+         message_label->setText(QString::fromStdString(notice));
+     }
+ 
+-    // How often the display refreshes, for the 120 FPS mods. Without vsync nothing waits for it, so
+-    // every image can be handed over.
+-    if (!Settings::values.use_vsync.GetValue()) {
+-        FileSys::BundledMods::SetHostRefreshRate(1000.0);
+-    } else if (const QScreen* screen = render_window ? render_window->screen() : nullptr) {
+-        FileSys::BundledMods::SetHostRefreshRate(screen->refreshRate());
+-    }
++    // For the 120 FPS mods: every image is handed over, as the swapchain does not wait for the
++    // display with them (Swapchain::WantsUnpacedPresent), and the display shows the newest
++    FileSys::BundledMods::SetHostRefreshRate(1000.0);
+ 
+     // Update movie status
+     const u64 current = movie.GetCurrentInputIndex();
+diff --git a/src/video_core/renderer_vulkan/vk_swapchain.cpp b/src/video_core/renderer_vulkan/vk_swapchain.cpp
+index a90e13373..49123696c 100644
+--- a/src/video_core/renderer_vulkan/vk_swapchain.cpp
++++ b/src/video_core/renderer_vulkan/vk_swapchain.cpp
+@@ -13,6 +13,7 @@
+ #include "common/settings.h"
+ #include "common/trace_markers.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
++#include "core/file_sys/bundled_mods.h"
+ #include "video_core/renderer_vulkan/vk_swapchain.h"
+ 
+ MICROPROFILE_DEFINE(Vulkan_Acquire, "Vulkan", "Swapchain Acquire", MP_RGB(185, 66, 245));
+@@ -61,6 +62,14 @@ bool Swapchain::IsPresentModeOutdated() const {
+ }
+ 
+ bool Swapchain::WantsUnpacedPresent(double frame_limit) {
++#ifndef ANDROID
++    // With a frame-rate mod that raises the refresh rate (120 FPS) the game is not to wait for
++    // the display: on a display that shows fewer images than that (gamescope set to 60 Hz, a
++    // frame limit) it would run in slow motion. The newest image is shown at each refresh.
++    if (FileSys::BundledMods::RefreshMultiplier() > 1) {
++        return true;
++    }
++#endif
+     return frame_limit > 100 || frame_limit == 0; // 0 = unthrottled
+ }
+ 
+-- 
+2.43.0
+
